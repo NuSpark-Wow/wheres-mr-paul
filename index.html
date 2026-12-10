@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script>
+/* ===== LearnWow add-on: mic stays on until you send + Erase / Clear under each box ===== */
+(function(){
+  /* ---------- 1. MIC STAYS ON ---------- */
+  var Native = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var active = [];
+  var starter = null;
+  var isAndroid = /Android/i.test(navigator.userAgent);
+  function mkRes(t, fin, c){ var r = [{ transcript: t, confidence: c || 0.9 }]; r.isFinal = fin; r.item = function(i){ return this[i]; }; return r; }
+  function spaced(list){ for (var i = 1; i < list.length; i++) { var t = list[i][0].transcript; if (t && !/^\s/.test(t)) list[i] = mkRes(" " + t, list[i].isFinal, list[i][0].confidence); } return list; }
+  function LWRec(){
+    this._et = document.createElement("span");
+    this.lang = ""; this.continuous = false; this.interimResults = false; this.maxAlternatives = 1; this.grammars = null;
+    var ev = ["result","end","error","start","audiostart","audioend","soundstart","soundend","speechstart","speechend","nomatch"];
+    for (var i = 0; i < ev.length; i++) this["on" + ev[i]] = null;
+    this._on = false;
+  }
+  LWRec.prototype.addEventListener = function(t, f, o){ this._et.addEventListener(t, f, o); };
+  LWRec.prototype.removeEventListener = function(t, f, o){ this._et.removeEventListener(t, f, o); };
+  LWRec.prototype.dispatchEvent = function(e){ return this._et.dispatchEvent(e); };
+  LWRec.prototype._emit = function(type, props){
+    var e = new Event(type);
+    if (props) for (var k in props) { try { Object.defineProperty(e, k, { value: props[k] }); } catch(x){} }
+    var h = this["on" + type];
+    if (typeof h === "function") { try { h.call(this, e); } catch(x){ setTimeout(function(){ throw x; }); } }
+    this._et.dispatchEvent(e);
+  };
+  LWRec.prototype.start = function(){
+    if (this._on) throw new Error("Already listening");
+    this._on = true; this._stopping = false; this._muted = false; this._fatal = false;
+    this._done = []; this._cur = []; this._t0 = Date.now();
+    this._starter = (starter && Date.now() - starter.t < 1500) ? starter.el : null;
+    active.push(this);
+    try { this._seg(true); }
+    catch(e){ this._on = false; active.splice(active.indexOf(this), 1); throw e; }
+  };
+  LWRec.prototype._seg = function(first){
+    var self = this, n = new Native();
+    this._n = n;
+    n.lang = this.lang || "en-US";
+    n.continuous = !isAndroid;
+    n.interimResults = !!this.interimResults;
+    n.maxAlternatives = this.maxAlternatives || 1;
+    if (first) {
+      n.onstart = function(){ if (self._n === n) self._emit("start"); };
+      n.onaudiostart = function(){ if (self._n === n) self._emit("audiostart"); };
+    }
+    n.onresult = function(e){
+      if (self._n !== n || self._muted) return;
+      var cur = [];
+      for (var i = 0; i < e.results.length; i++) { var r = e.results[i]; cur.push(mkRes(r[0].transcript, r.isFinal, r[0].confidence)); }
+      self._cur = cur;
+      self._emit("result", { results: spaced(self._done.concat(cur)), resultIndex: self._done.length + (e.resultIndex || 0), emma: null, interpretation: null });
+    };
+    n.onerror = function(e){
+      if (self._n !== n) return;
+      var err = e.error;
+      if (err === "no-speech" || err === "aborted") return;   // quiet pause: just keep listening
+      self._fatal = true;
+      self._emit("error", { error: err, message: e.message || "" });
+    };
+    n.onend = function(){
+      if (self._n !== n) return;
+      for (var i = 0; i < self._cur.length; i++) { var r = self._cur[i]; if (r[0].transcript.trim()) self._done.push(mkRes(r[0].transcript, true, r[0].confidence)); }
+      self._cur = [];
+      if (!self._stopping && !self._fatal && !document.hidden && Date.now() - self._t0 < 300000) {
+        setTimeout(function(){
+          if (self._stopping || !self._on) return self._finish();
+          try { self._seg(false); } catch(x){ self._finish(); }
+        }, 60);
+        return;
+      }
+      self._finish();
+    };
+    n.start();
+  };
+  LWRec.prototype._finish = function(){
+    if (!this._on) return;
+    this._on = false; this._n = null;
+    var i = active.indexOf(this); if (i >= 0) active.splice(i, 1);
+    this._emit("end");
+  };
+  LWRec.prototype.stop = function(){
+    if (!this._on) return;
+    var self = this; this._stopping = true;
+    try { if (this._n) this._n.stop(); else this._finish(); } catch(e){ this._finish(); }
+    setTimeout(function(){ self._finish(); }, 2500);
+  };
+  LWRec.prototype.abort = function(){
+    if (!this._on) return;
+    var self = this; this._stopping = true; this._muted = true;
+    try { if (this._n) this._n.abort(); } catch(e){}
+    setTimeout(function(){ self._finish(); }, 800);
+  };
+  if (Native) { window.SpeechRecognition = LWRec; window.webkitSpeechRecognition = LWRec; }
+
+  function micLike(el, r){
+    if (r._starter && (r._starter === el || r._starter.contains(el) || el.contains(r._starter))) return true;
+    var s = (el.id || "") + " " + (typeof el.className === "string" ? el.className : "") + " " + (el.getAttribute("aria-label") || "") + " " + (el.textContent || "");
+    return /mic|🎤|👂|⏹|■/i.test(s);
+  }
+  // Clicking Ask / Send / Go (or any other button) turns the mic off; the mic button itself still toggles it.
+  document.addEventListener("click", function(e){
+    var b = e.target && e.target.closest && e.target.closest("button, [role=button], a, input[type=submit], input[type=button], .btn");
+    if (!b) return;
+    if (!active.length) { starter = { el: b, t: Date.now() }; return; }
+    active.slice().forEach(function(r){ if (!micLike(b, r)) r.abort(); });
+  }, true);
+  document.addEventListener("keydown", function(e){
+    if (e.key !== "Enter" || !active.length) return;
+    var t = e.target;
+    if (t && (t.tagName === "INPUT" || (t.tagName === "TEXTAREA" && !e.shiftKey))) active.slice().forEach(function(r){ r.abort(); });
+  }, true);
+  document.addEventListener("visibilitychange", function(){ if (document.hidden) active.slice().forEach(function(r){ r.stop(); }); });
+
+  /* ---------- 2. ERASE / CLEAR UNDER EACH BOX ---------- */
+  var FIELD = "textarea, input:not([type]), input[type=text], input[type=search], input[type=email], input[type=url], input[type=tel]";
+  var css = ".lw-eb-bar{display:flex!important;gap:8px!important;flex-wrap:wrap!important;margin:6px 0 2px!important;padding:0!important;width:auto!important;background:none!important;border:0!important;box-shadow:none!important}" +
+    ".lw-eb-bar.lw-eb-off{display:none!important}" +
+    ".lw-eb-bar.lw-eb-full{flex:0 0 100%!important;grid-column:1/-1!important;max-width:100%!important}" +
+    ".lw-eb-bar button.lw-eb{all:unset;box-sizing:border-box!important;display:inline-flex!important;align-items:center!important;gap:5px!important;min-height:30px!important;padding:4px 13px!important;border-radius:999px!important;border:1px solid rgba(128,128,128,.55)!important;background:rgba(128,128,128,.14)!important;color:inherit!important;font-family:inherit!important;font-size:13px!important;font-weight:600!important;line-height:1.2!important;cursor:pointer!important;opacity:.9!important;-webkit-tap-highlight-color:transparent!important;user-select:none!important;-webkit-user-select:none!important;width:auto!important;height:auto!important;margin:0!important;text-transform:none!important;letter-spacing:normal!important}" +
+    ".lw-eb-bar button.lw-eb:hover{opacity:1!important;background:rgba(128,128,128,.24)!important}" +
+    ".lw-eb-bar button.lw-eb:active{transform:scale(.96)!important}";
+  var bars = [];
+  function saveSel(f){ try { f._lwSel = { s: f.selectionStart, e: f.selectionEnd, v: f.value }; } catch(x){} }
+  function visible(el){ return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length); }
+  function rowBox(el){
+    var cs = getComputedStyle(el);
+    if (/grid/.test(cs.display)) return cs.gridTemplateColumns.trim().split(/\s+/).length > 1;
+    return /flex/.test(cs.display) && !/column/.test(cs.flexDirection);
+  }
+  function fire(f){
+    try { f.dispatchEvent(new Event("input", { bubbles: true })); } catch(x){}
+    try { f.dispatchEvent(new Event("change", { bubbles: true })); } catch(x){}
+  }
+  function pickTarget(bar){
+    var list = bar._targets.filter(function(f){ return f.isConnected; });
+    var best = null;
+    list.forEach(function(f){ if (f._lwTouched && (!best || f._lwTouched > best._lwTouched)) best = f; });
+    if (best) return best;
+    for (var i = list.length - 1; i >= 0; i--) if (list[i].value) return list[i];
+    return list[0];
+  }
+  function eraseWord(f){
+    if (f.readOnly || f.disabled) return;
+    var v = f.value, s, e, sel = f._lwSel;
+    if (sel && sel.v === v && sel.s != null) { s = Math.min(sel.s, v.length); e = Math.min(sel.e, v.length); }
+    else { s = e = v.length; }
+    if (s === e) {
+      var p = s, a = p, b = p;
+      while (a > 0 && !/\s/.test(v[a - 1])) a--;
+      while (b < v.length && !/\s/.test(v[b])) b++;
+      if (a === b) {                       // cursor sits in a space: take the word before it
+        b = p; while (b > 0 && /\s/.test(v[b - 1])) b--;
+        a = b; while (a > 0 && !/\s/.test(v[a - 1])) a--;
+        if (a === b) return;
+      }
+      s = a; e = b;
+    }
+    var left = v.slice(0, s), right = v.slice(e);
+    if (/\s$/.test(left) && /^\s/.test(right)) right = right.replace(/^[ \t]+/, "");
+    else if (!left.trim()) right = right.replace(/^[ \t]+/, "");
+    if (!right.trim()) left = left.replace(/[ \t]+$/, "");
+    f.value = left + right;
+    var pos = left.length;
+    try { if (document.activeElement === f) f.setSelectionRange(pos, pos); } catch(x){}
+    f._lwSel = { s: pos, e: pos, v: f.value };
+    fire(f);
+  }
+  function clearField(f){
+    if (f.readOnly || f.disabled) return;
+    f.value = ""; f._lwSel = { s: 0, e: 0, v: "" };
+    fire(f);
+  }
+  function makeBar(anchor){
+    var bar = document.createElement("div");
+    bar.className = "lw-eb-bar"; bar.setAttribute("data-lw-eb", "1"); bar._targets = [];
+    bar.innerHTML = '<button type="button" class="lw-eb" data-act="erase" aria-label="Erase the word you picked, or the last word">⌫ Erase</button><button type="button" class="lw-eb" data-act="clear" aria-label="Clear the whole box">✕ Clear</button>';
+    bar.addEventListener("mousedown", function(e){ e.preventDefault(); });
+    bar.addEventListener("click", function(e){
+      var b = e.target.closest("button.lw-eb"); if (!b) return;
+      e.preventDefault();
+      var f = pickTarget(bar); if (!f) return;
+      if (b.getAttribute("data-act") === "clear") clearField(f); else eraseWord(f);
+    });
+    anchor.parentNode.insertBefore(bar, anchor.nextSibling);
+    if (anchor.parentElement && rowBox(anchor.parentElement)) bar.classList.add("lw-eb-full");
+    bar._anchor = anchor;
+    bars.push(bar);
+    return bar;
+  }
+  var waiting = [];
+  function sideBySide(node, parent){
+    var r = node.getBoundingClientRect();
+    if (!r.height) return false;
+    for (var i = 0; i < parent.children.length; i++) {
+      var c = parent.children[i];
+      if (c === node || c.hasAttribute("data-lw-eb")) continue;
+      var cr = c.getBoundingClientRect();
+      if (!cr.width || !cr.height) continue;
+      if (Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top) > Math.min(r.height, cr.height) * 0.5) return true;
+    }
+    return false;
+  }
+  function attach(f){
+    if (f._lwEb || f.closest("[data-lw-eb]") || f.closest("[data-no-erase]")) return;
+    if (f.type === "hidden" || !f.parentNode) return;
+    var ml = parseInt(f.getAttribute("maxlength"), 10);
+    if (ml && ml <= 4) return;                 // puzzle squares and tiny answer cells stay clean
+    f._lwEb = true;
+    ["select", "keyup", "mouseup", "touchend", "focus", "input"].forEach(function(ev){
+      f.addEventListener(ev, function(){ f._lwTouched = Date.now(); setTimeout(function(){ saveSel(f); }, 0); });
+    });
+    f.addEventListener("blur", function(){ saveSel(f); });
+    waiting.push(f);
+  }
+  function place(f){
+    var anchor = f, up = 0;
+    while (up < 3 && anchor.parentElement && anchor.parentElement !== document.body && rowBox(anchor.parentElement) && sideBySide(anchor, anchor.parentElement)) { anchor = anchor.parentElement; up++; }
+    var bar = null;
+    for (var i = 0; i < bars.length; i++) if (bars[i]._anchor === anchor && bars[i].isConnected) { bar = bars[i]; break; }
+    if (!bar) bar = makeBar(anchor);
+    bar._targets.push(f);
+  }
+  function scan(root){
+    if (!root || !root.querySelectorAll) return;
+    if (root.matches && root.matches(FIELD)) attach(root);
+    var list = root.querySelectorAll(FIELD);
+    for (var i = 0; i < list.length; i++) attach(list[i]);
+  }
+  function sync(){
+    for (var w = waiting.length - 1; w >= 0; w--) {
+      var f = waiting[w];
+      if (!f.isConnected) { waiting.splice(w, 1); continue; }
+      if (visible(f)) { waiting.splice(w, 1); if (f.offsetWidth >= 70) place(f); }
+    }
+    for (var i = bars.length - 1; i >= 0; i--) {
+      var bar = bars[i], live = bar._targets.filter(function(f){ return f.isConnected; });
+      if (!live.length || !bar.isConnected) { if (bar.parentNode) bar.parentNode.removeChild(bar); bars.splice(i, 1); continue; }
+      var show = live.some(function(f){ return visible(f) && !f.readOnly && !f.disabled; });
+      bar.classList.toggle("lw-eb-off", !show);
+    }
+  }
+  function init(){
+    var st = document.createElement("style"); st.textContent = css; document.head.appendChild(st);
+    scan(document.body); sync();
+    var pending = false;
+    new MutationObserver(function(muts){
+      var hit = false;
+      for (var i = 0; i < muts.length && !hit; i++) for (var j = 0; j < muts[i].addedNodes.length; j++) { var n = muts[i].addedNodes[j]; if (n.nodeType === 1 && !n.hasAttribute("data-lw-eb")) { hit = true; break; } }
+      if (!hit || pending) return;
+      pending = true;
+      requestAnimationFrame(function(){ pending = false; scan(document.body); sync(); });
+    }).observe(document.body, { childList: true, subtree: true });
+    setInterval(sync, 600);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
+})();
+</script>
+<!-- LearnWow member pass (do not remove): gets the member pass from nusparklearnwow.com and shows the Join screen when a visitor runs out of tries -->
+<script>
+(function () {
+  if (window.__lwgate) return; window.__lwgate = 1;
+  var JOIN = "https://nusparklearnwow.com/join/", LOGIN = "https://nusparklearnwow.com/membership-login/";
+  var LW = { pass: null, vid: "" };
+  try { LW.vid = localStorage.getItem("lw_vid") || ""; if (!LW.vid) { LW.vid = (Date.now().toString(36) + Math.random().toString(36).slice(2, 12)); localStorage.setItem("lw_vid", LW.vid); } }
+  catch (e) { LW.vid = "s" + Math.random().toString(36).slice(2, 12); }
+  var okHost = /(^|\.)(nusparklearnwow|nusparkpublishing|nusparkmarketing)\.com$/;
+  // Ask the website page for the member pass. This tool can load before the page's own script is listening,
+  // so it keeps asking until the page answers (and asks again right before a request if it still has no answer).
+  var answered = false, waiters = [];
+  function askPass() { try { window.parent.postMessage({ type: "lw-pass-request" }, "*"); } catch (x) {} }
+  var ready = new Promise(function (done) {
+    if (window.parent === window) { answered = true; return done(); }
+    var fin = false, end = function () { if (!fin) { fin = true; done(); } };
+    window.addEventListener("message", function (e) {
+      var d = e.data; if (!d || d.type !== "lw-pass") return;
+      try { if (!okHost.test(new URL(e.origin).hostname)) return; } catch (x) { return; }
+      LW.pass = d.pass || null; answered = true;
+      if (d.vid && /^[a-z0-9]{6,40}$/i.test(d.vid)) LW.vid = "w" + d.vid;
+      end(); waiters.splice(0).forEach(function (w) { w(); });
+    });
+    askPass();
+    [400, 1000, 2000, 3500, 6000, 10000].forEach(function (ms) { setTimeout(function () { if (!answered) askPass(); }, ms); });
+    setTimeout(end, 3000);
+  });
+  function passReady() {
+    if (answered || window.parent === window) return Promise.resolve();
+    askPass();
+    return new Promise(function (done) { waiters.push(done); setTimeout(done, 2000); });
+  }
+
+  var lastAct = 0;
+  ["pointerdown", "keydown", "touchstart"].forEach(function (ev) { window.addEventListener(ev, function (e) { if (e.isTrusted) lastAct = Date.now(); }, true); });
+
+  var shown = false;
+  function show(j) {
+    if (shown) return; shown = true;
+    var reason = j && j.lwgate;
+    var title = reason === "budget" ? "You've reached this month's limit" : reason === "preview" ? "This is a members feature" : "You've used your tries";
+    var text = reason === "budget"
+      ? "Your membership has hit its monthly usage limit. It resets at the start of next month. Questions? Contact us at nusparklearnwow.com/support."
+      : "Join LearnWow to unlock all 50+ experiences. 7-day trial, then $29.99/month. Cancel anytime.";
+    var box = document.createElement("div");
+    box.setAttribute("style", "position:fixed;inset:0;z-index:2147483647;background:rgba(10,25,60,.72);display:flex;align-items:center;justify-content:center;padding:20px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif");
+    var btn = "display:inline-block;margin:6px;padding:14px 28px;border-radius:40px;font-weight:800;font-size:17px;text-decoration:none;";
+    box.innerHTML =
+      '<div style="background:#123166;color:#fff;max-width:440px;width:100%;border-radius:22px;padding:30px 26px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.35)">' +
+      '<div style="font-size:40px;line-height:1;color:#F2B33D">&#10022;</div>' +
+      '<div style="font-size:24px;font-weight:800;margin:10px 0 8px">' + title + '</div>' +
+      '<div style="font-size:16px;line-height:1.5;opacity:.92;margin-bottom:18px">' + text + '</div>' +
+      (reason === "budget" ? "" : '<a target="_top" href="' + JOIN + '" style="' + btn + 'background:#F2B33D;color:#123166">Join Now</a>') +
+      '<a target="_top" href="' + LOGIN + '" style="' + btn + 'background:transparent;color:#fff;border:2px solid rgba(255,255,255,.6)">Member Log In</a>' +
+      '<div><button type="button" style="margin-top:10px;background:none;border:0;color:#cfd8ef;font-size:14px;cursor:pointer;text-decoration:underline">Keep looking around</button></div>' +
+      "</div>";
+    box.querySelector("button").onclick = function () { box.remove(); shown = false; };
+    (document.body || document.documentElement).appendChild(box);
+  }
+
+  // Tries left: a small note for visitors ("3 of 8 tries left"), plus a friendly heads-up on the last one.
+  var nudged = false;
+  function tries(left, total) {
+    if (!(left >= 0)) return;
+    var el = document.getElementById("lwTries");
+    if (!el) {
+      el = document.createElement("div"); el.id = "lwTries";
+      el.setAttribute("style", "position:fixed;left:12px;bottom:12px;z-index:2147483646;background:#123166;color:#fff;border:2px solid #F2B33D;border-radius:999px;padding:7px 12px 7px 14px;font:600 13px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 6px 18px rgba(0,0,0,.3);display:flex;gap:8px;align-items:center");
+      (document.body || document.documentElement).appendChild(el);
+    }
+    el.innerHTML = '<span>&#10022; ' + left + (total ? ' of ' + total : '') + ' tr' + (left === 1 ? 'y' : 'ies') + ' left</span><a target="_top" href="' + JOIN + '" style="color:#F2B33D;font-weight:800;text-decoration:none">Join</a><button type="button" aria-label="Hide" style="background:none;border:0;color:#cfd8ef;font-size:15px;cursor:pointer;padding:0 0 0 2px">&times;</button>';
+    el.querySelector("button").onclick = function () { el.remove(); };
+    if (left === 1 && !nudged) {
+      nudged = true;
+      var n = document.createElement("div");
+      n.setAttribute("style", "position:fixed;left:12px;bottom:58px;z-index:2147483646;max-width:300px;background:#fff;color:#123166;border-radius:14px;padding:12px 14px;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 10px 26px rgba(0,0,0,.3);border-top:4px solid #F2B33D");
+      n.innerHTML = '<b>One try left!</b><br>Members get every one of the 50+ experiences, with no limits. Start with a 7-day trial and cancel anytime.<div style="margin-top:8px"><a target="_top" href="' + JOIN + '" style="background:#F2B33D;color:#123166;font-weight:800;padding:7px 14px;border-radius:999px;text-decoration:none">See membership</a> <button type="button" style="background:none;border:0;color:#123166;text-decoration:underline;cursor:pointer;font-size:13px">Got it</button></div>';
+      n.querySelector("button").onclick = function () { n.remove(); };
+      (document.body || document.documentElement).appendChild(n);
+      setTimeout(function () { if (n.parentNode) n.remove(); }, 15000);
+    }
+  }
+
+  var of = window.fetch && window.fetch.bind(window);
+  if (!of) return;
+  window.fetch = function (input, init) {
+    var url = typeof input === "string" ? input : (input && input.url) || String(input || "");
+    var u; try { u = new URL(url, location.href); } catch (e) { return of(input, init); }
+    if (u.origin !== location.origin || u.pathname.indexOf("/api/") !== 0) return of(input, init);
+    var act = Date.now() - lastAct < 30000;
+    return ready.then(passReady).then(function () {
+      var o = {}; if (init) for (var k in init) o[k] = init[k];
+      var hd = new Headers(o.headers || (typeof input !== "string" && input && input.headers) || undefined);
+      if (LW.pass) hd.set("x-lw-pass", LW.pass);
+      hd.set("x-lw-vid", LW.vid);
+      if (act) hd.set("x-lw-act", "1");
+      o.headers = hd;
+      return of(input, o);
+    }).then(function (r) {
+      if (r.status === 402) r.clone().json().then(function (j) { if (j && j.lwgate) show(j); }).catch(function () {});
+      try { var tl = r.headers.get("x-lw-left"); if (tl !== null && r.status !== 402) tries(parseInt(tl, 10), parseInt(r.headers.get("x-lw-total") || "0", 10)); } catch (e) {}
+      return r;
+    });
+  };
+})();
+</script>
+
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Where's Mr. Paul?</title>
+<meta name="claude:search" content=""Where's Mr. Paul?" is a Learn...Wow! scavenger hunt game set in a cozy professor's study. Players tap objects on shelves, desk and floor, answer a learning question to move each object aside, and hunt for a hidden cartoon Mr. Paul using subtle hints. Earn up to four stars for finding him in few peeks. A hidden-object trivia game.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Nunito:wght@400;700;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: warm, playful, a little mischievous — a professor's study after hours
+   IDEA: an old study crammed with curiosities; every object is a locked door
+   PICTURE: the room itself — a cluttered study of 20 objects (bird's-eye view on phones), Mr. Paul hiding behind one
+   COLOUR+TYPE: oxblood walls, honey wood, sunflower accent; Baloo 2 titles + Nunito
+   LAYOUT: banner, compact title, the room fills the screen, bubble pinned on top */
+:root{color-scheme:light dark;--wall:#4a1e26;--wall2:#5c2731;--wood:#9a6436;--wood2:#6e4322;--ink:#fff6ea;--soft:#f3d9c4;--acc:#ffc83d;--good:#7fd08a;--bad:#ff8a7a;--card:#fff6ea;--cardink:#2a1216}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--wall);color:var(--ink);font:16px/1.55 Nunito,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Baloo 2",Nunito,sans-serif;line-height:1.05;margin:0;text-wrap:balance}
+button{font:inherit;cursor:pointer;min-height:44px;border-radius:12px;border:0}
+button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.hide{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.banner{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;padding:10px max(3vw,10px);background:var(--wall2);border-bottom:4px solid var(--wood2)}
+.banner div{aspect-ratio:1;border-radius:12px;display:grid;place-items:center;font-size:clamp(20px,4vw,34px);background:linear-gradient(160deg,#ffffff22,#00000033);box-shadow:inset 0 -3px 0 #00000040}
+.banner small{display:block;font-size:11px;color:var(--soft);text-align:center;margin-top:-4px}
+</style>
+<div class="banner" id="banner" aria-hidden="true"></div>
+
+<style>
+.top{padding:16px max(4vw,14px) 6px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.top h1{font-size:clamp(28px,5vw,44px);color:var(--acc)}
+.top p{margin:2px 0 0;color:var(--soft);font-size:15px}
+.ctrls{display:flex;flex-wrap:wrap;gap:6px}
+.ctrls button{background:#ffffff1a;color:var(--ink);padding:0 12px;font-weight:700;font-size:14px}
+.ctrls button:hover{background:#ffffff30}
+</style>
+<header class="top">
+  <div>
+    <h1>Where's Mr. Paul?</h1>
+    <p>Lost in the Room of Knowledge. Answer to peek, learn something new and find him.</p>
+  </div>
+  <div class="ctrls" id="ctrls">
+    <button id="bHelp">❓ How to Play</button>
+    <button id="bPause">⏸ Pause</button>
+    <button id="bStop">⏹ Stop</button>
+    <button id="bRestart">↻ Restart</button>
+    <button id="bStart">⏮ Back to Start</button>
+    <button id="bClose">✕ Close</button>
+  </div>
+</header>
+
+<style>
+.start{max-width:640px;margin:10px auto 40px;padding:22px;background:var(--card);color:var(--cardink);border-radius:20px;box-shadow:0 10px 0 var(--wood2)}
+.start h2{font-size:30px;margin-bottom:6px}
+.start p{margin:0 0 14px}
+.lv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.lv button{background:#f1e2d3;color:var(--cardink);padding:12px;text-align:left;font-weight:800;border:3px solid transparent}
+.lv button span{display:block;font-weight:400;font-size:14px}
+.lv button.on{border-color:var(--wall);background:#ffe9a8}
+.other label{font-weight:800;display:block}
+.other .ex{font-size:14px;color:#6b4a42;margin:2px 0 6px}
+.other input{width:100%;font-size:16px;padding:12px;border-radius:12px;border:2px solid #d9bfa8;background:#fff}
+.tiny{display:flex;gap:6px;margin-top:6px}
+.tiny button{min-height:32px;font-size:13px;padding:0 10px;background:#eadbcc;color:var(--cardink)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.chips button{min-height:32px;font-size:14px;padding:0 10px;background:#ffd9d2;color:var(--cardink)}
+.go{width:100%;margin-top:16px;background:var(--wall);color:var(--acc);font-family:"Baloo 2";font-size:22px;font-weight:800;min-height:56px}
+.rules{font-size:15px;margin-top:16px;padding-top:12px;border-top:2px dashed #d9bfa8}
+.rules h3,.help h2{font-size:22px;margin:0 0 6px;color:var(--wall)}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.steps li{display:flex;gap:10px;align-items:flex-start;line-height:1.4}
+.steps li>span{flex:none;width:34px;height:34px;border-radius:50%;background:#ffe9a8;display:grid;place-items:center;font-size:18px}
+.steps b{color:var(--wall)}
+.nw{white-space:nowrap}
+</style>
+<section class="start" id="startScr">
+  <h2>Ready to hunt?</h2>
+  <p>Mr. Paul is lost somewhere in his own study, hiding behind one of 20 things. Answer questions to look behind them and find him. The room is different every visit.</p>
+  <div class="lv" id="lv">
+    <button data-l="e">🟢 Easy<span>Warm-up questions</span></button>
+    <button data-l="m">🟡 Medium<span>Make you think a bit</span></button>
+    <button data-l="h">🔴 Hard<span>For the know-it-alls</span></button>
+    <button data-l="x" class="on">🎲 Mix It Up<span>A blend of all three</span></button>
+  </div>
+  <div class="other">
+    <label for="oth">Other</label>
+    <div class="ex">Example: "mostly space," "harder history," or "music and sports"</div>
+    <input id="oth" type="text" autocomplete="off">
+  </div>
+  <button class="go" id="bGo">Start the Hunt</button>
+  <div class="rules">
+    <h3>How to play</h3>
+    <ol class="steps">
+      <li><span>🎯</span><div><b>Pick your challenge.</b> Easy, Medium, Hard or Mix It Up.</div></li>
+      <li><span>👆</span><div><b>Tap any object</b> in Mr. Paul's study to get its question.</div></li>
+      <li><span>✅</span><div><b>Answer right</b> and the object slides away so you can peek behind it.</div></li>
+      <li><span>🔒</span><div><b>Answer wrong</b> and it locks. Get 2 right answers anywhere else to unlock it. Not sure? Tap <b>Skip for now</b>.</div></li>
+      <li><span>🕵️</span><div><b>Read the P.S.</b> After every peek, Mr. Paul drops a sneaky hint about where he's hiding.</div></li>
+      <li><span>⭐</span><div><b>Find him fast.</b> <span class="nw">1–5 peeks = ⭐⭐⭐⭐</span> · <span class="nw">6–10 = ⭐⭐⭐</span> · <span class="nw">11–15 = ⭐⭐</span> · <span class="nw">16–20 = ⭐</span></div></li>
+    </ol>
+  </div>
+</section>
+
+<style>
+.game{padding:0 max(3vw,10px) 40px}
+.status{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:center;margin:6px 0 10px;font-weight:800}
+.status span{background:#00000030;padding:6px 12px;border-radius:999px;font-size:14px}
+.bubble{position:sticky;top:8px;z-index:20;max-width:900px;margin:0 auto 12px;display:flex;gap:10px;align-items:flex-start;background:var(--card);color:var(--cardink);border-radius:18px;padding:10px 12px;box-shadow:0 6px 0 var(--wood2);transition:opacity .3s,transform .3s}
+.bubble.off{opacity:0;transform:translateY(-8px);pointer-events:none}
+.bubble .face{flex:none;width:58px;height:58px;border-radius:50%;overflow:hidden;background:#ffe9a8}.bubble .face svg{width:100%;height:100%}
+.bubble .txt{flex:1;font-size:15px}
+.bubble .txt b{color:var(--wall)}
+.bubble .ps{display:block;margin-top:6px;padding-top:6px;border-top:2px dashed #e2cbb7;font-style:italic}
+.bubble .x{flex:none;min-height:36px;width:36px;background:#eadbcc;color:var(--cardink);font-weight:800}
+.room{position:relative;max-width:560px;aspect-ratio:600/880;margin:0 auto;border-radius:20px;border:6px solid var(--wood2);overflow:hidden}
+.mscene{position:absolute;inset:0}.mscene svg{width:100%;height:100%;display:block}
+.spot{position:absolute;left:calc(var(--mx)*1%);top:calc(var(--my)*1%);width:17.5%;transform:translate(-50%,-50%);aspect-ratio:1/1.05;border-radius:14px;background:#2a1216cc;overflow:hidden;box-shadow:0 4px 10px #0008;outline:2px solid #ffffff55;outline-offset:-2px}
+.obj{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;background:linear-gradient(170deg,#ffffff38,#ffffff12);color:var(--ink);border-radius:14px;transition:transform .7s cubic-bezier(.5,-.3,.4,1.3),opacity .7s;padding:4px}
+.obj .em{font-size:clamp(24px,7vw,44px);line-height:1;filter:drop-shadow(0 4px 2px #0006)}
+.obj .nm{font-size:clamp(9px,2.4vw,13px);font-weight:800;text-align:center;line-height:1.1;text-shadow:0 1px 2px #000}
+.obj:hover{background:linear-gradient(170deg,#ffffff33,#ffffff12)}
+.obj.gone{transform:translateX(110%) rotate(18deg);opacity:0;pointer-events:none}
+.obj.lock::after{content:attr(data-c);position:absolute;top:4px;right:6px;font-size:13px;font-weight:800;background:#00000066;border-radius:999px;padding:1px 7px}
+.obj.lock{opacity:.6}
+.behind{position:absolute;inset:0;display:grid;place-items:center;color:var(--soft);font-size:13px;font-weight:700;border:2px dashed #ffffff30;border-radius:14px}
+.behind svg{width:80%;height:80%}
+.found{animation:pop .6s ease-out}
+@keyframes pop{0%{transform:scale(.3)}70%{transform:scale(1.15)}100%{transform:scale(1)}}
+.note{text-align:center;font-size:13px;color:var(--soft);margin-top:12px}
+.scene{display:none}
+@media (min-width:900px){
+ .room{max-width:1240px;aspect-ratio:16/9}
+ .scene{display:block;position:absolute;inset:0}.scene svg{width:100%;height:100%;display:block}.mscene{display:none}
+ .spot{left:calc(var(--x)*1%);top:calc(var(--y)*1%);width:7.3%;background:#2a1216cc;box-shadow:0 6px 12px #0007}
+ .obj{background:linear-gradient(170deg,#ffffff38,#ffffff14);backdrop-filter:blur(1px)}
+ .obj .em{font-size:clamp(30px,3.6vw,52px)}.obj .nm{font-size:12px;text-shadow:0 1px 2px #000}
+ .behind{background:#00000030}
+ .bubble{max-width:1240px}
+}
+</style>
+<section class="game hide" id="gameScr">
+  <div class="status"><span id="sLevel">Mix It Up</span><span id="sPeeks">Peeks: 0</span><span id="sStars">On pace for ⭐⭐⭐⭐</span></div>
+  <div class="bubble off" id="bubble" role="status" aria-live="polite">
+    <div class="face" id="bFace"></div>
+    <div class="txt" id="bTxt"></div>
+    <button class="x" id="bX" aria-label="Dismiss">✕</button>
+  </div>
+  <div class="room" id="room"></div>
+</section>
+
+<style>
+.modal{position:fixed;inset:0;z-index:50;background:#1a080bcc;display:grid;place-items:center;padding:16px}
+.mbox{width:min(560px,100%);max-height:92vh;overflow:auto;background:var(--card);color:var(--cardink);border-radius:20px;padding:18px;box-shadow:0 10px 0 var(--wood2)}
+.tags{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.tags span{font-size:13px;font-weight:800;background:#f1e2d3;padding:3px 10px;border-radius:999px}
+.mhead{display:flex;gap:12px;align-items:center;margin-bottom:8px}
+.mhead .em{font-size:48px}
+.mhead h2{font-size:26px}
+.q{font-size:18px;font-weight:700;margin:6px 0 12px}
+.opts{display:grid;gap:8px}
+.opts button{background:#f1e2d3;color:var(--cardink);text-align:left;padding:10px 14px;font-size:16px;border:3px solid transparent}
+.opts button:hover{border-color:#d9bfa8}
+.cancel{margin-top:12px;background:transparent;color:#6b4a42;text-decoration:underline;font-size:14px}
+.end h2{font-size:38px;color:var(--wall)}
+.stars{font-size:40px;margin:8px 0}
+.end .lbl{font-family:"Baloo 2";font-size:24px;font-weight:800}
+.end ul{padding-left:20px;margin:6px 0 12px}
+.end a{color:var(--wall);font-weight:800}
+.end .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.end .btns button{background:var(--wall);color:var(--acc);font-weight:800}
+.end .btns button+button{background:#eadbcc;color:var(--cardink)}
+.pz{text-align:center}
+.pz h2{font-size:40px;color:var(--wall)}
+.pz button{margin-top:12px;background:var(--wall);color:var(--acc);font-weight:800;padding:0 24px}
+</style>
+<div class="modal hide" id="qModal"><div class="mbox" id="qBox"></div></div>
+<div class="modal hide" id="endModal"><div class="mbox end" id="endBox"></div></div>
+<div class="modal hide" id="helpModal"><div class="mbox help"><h2>How to play</h2><ol class="steps">
+      <li><span>🎯</span><div><b>Pick your challenge.</b> Easy, Medium, Hard or Mix It Up.</div></li>
+      <li><span>👆</span><div><b>Tap any object</b> in Mr. Paul's study to get its question.</div></li>
+      <li><span>✅</span><div><b>Answer right</b> and the object slides away so you can peek behind it.</div></li>
+      <li><span>🔒</span><div><b>Answer wrong</b> and it locks. Get 2 right answers anywhere else to unlock it. Not sure? Tap <b>Skip for now</b>.</div></li>
+      <li><span>🕵️</span><div><b>Read the P.S.</b> After every peek, Mr. Paul drops a sneaky hint about where he's hiding.</div></li>
+      <li><span>⭐</span><div><b>Find him fast.</b> <span class="nw">1–5 peeks = ⭐⭐⭐⭐</span> · <span class="nw">6–10 = ⭐⭐⭐</span> · <span class="nw">11–15 = ⭐⭐</span> · <span class="nw">16–20 = ⭐</span></div></li>
+    </ol><p style="margin:12px 0 0;font-size:14px">Every visit is a brand-new room, with new things to learn and a new hiding spot.</p><button class="go" id="bHelpX" style="margin-top:14px">Got it, let's hunt!</button></div></div>
+<div class="modal hide" id="pauseModal"><div class="mbox pz"><h2>Paused</h2><p>Mr. Paul is waiting quietly behind something…</p><button id="bResume">▶ Resume</button></div></div>
+<div class="modal hide" id="closeModal"><div class="mbox pz"><h2>Room closed</h2><p>Come back any time. The room will be rearranged.</p><button id="bReopen">Open the room</button></div></div>
+
+<script>
+{
+const SUBJ={
+ space:{label:"Space",icon:"🪐"},
+ science:{label:"Science",icon:"🔬"},
+ tech:{label:"Tech",icon:"💻"},
+ history:{label:"History",icon:"🦴"},
+ nature:{label:"Nature",icon:"🌿"},
+ music:{label:"Music",icon:"🎵"},
+ sports:{label:"Sports",icon:"⚾"},
+ inventions:{label:"Inventions",icon:"💡"}
+};
+const ALIAS={space:["space","planet","star","astronom","moon"],science:["science","chemistry","biology","lab"],tech:["tech","computer","gadget","video game"],history:["history","historic","ancient","dinosaur"],nature:["nature","animal","plant","earth","rock"],music:["music","song","instrument"],sports:["sport","baseball","football","basketball","tennis"],inventions:["invent"]};
+
+/* Each question: [question, [correct answer first, then 3 wrong], "Nice job" fact] — answers get shuffled on screen */
+const OBJ=[
+{n:"Telescope",e:"🔭",s:"space",h:["I'm close to something that makes faraway things feel near.","Something near me does its best work after dark."],
+ q:{e:["What does a telescope help you see?",["Things that are very far away","Tiny germs","The inside of your body","Sound waves"],"In 1610, Galileo pointed a homemade telescope at Jupiter and spotted four moons circling it."],
+    m:["About how long does sunlight take to reach Earth?",["About 8 minutes","About 8 seconds","About 8 hours","About 8 days"],"The Sun is about 93 million miles away, so the sunlight hitting you right now left the Sun about 8 minutes ago."],
+    h:["The Hubble Space Telescope orbits above Earth mainly to get away from what?",["Earth's blurry, shifting air","Bird strikes","Earth's gravity","Radio noise from cities"],"Air bends starlight as it moves, which is why stars <b>twinkle</b>. Above the air, Hubble gets a steady, sharp view. It launched in 1990."]}},
+{n:"Rocket",e:"🚀",s:"space",h:["Something near me is very loud when it leaves.","I'm close to something that pushes down to go up."],
+ q:{e:["What pushes a rocket up off the ground?",["Hot gas blasting out the bottom","Big wings catching air","Giant magnets","Strong wind"],"That's Newton's third law: every <b>action</b> has an equal and opposite <b>reaction</b>. Gas shoots down, so the rocket goes up."],
+    m:["In what year did people first walk on the Moon?",["1969","1959","1965","1975"],"Apollo 11 landed on July 20, 1969. Neil Armstrong and Buzz Aldrin walked on the surface while Michael Collins circled overhead."],
+    h:["About how fast must a rocket go to break free of Earth's gravity?",["About 25,000 mph","About 700 mph","About 7,000 mph","About 250,000 mph"],"That's called <b>escape velocity</b>, the speed needed to leave a planet's pull for good: about 7 miles every second."]}},
+{n:"Moon Globe",e:"🌕",s:"space",h:["Something near me has had only twelve visitors, ever.","I'm close to something that tugs on the ocean every day."],
+ q:{e:["Why does the Moon seem to change shape during the month?",["We see different amounts of its sunlit side","It actually shrinks and grows","Clouds cover parts of it","Earth's shadow falls on it every night"],"These changes are the Moon's <b>phases</b>. A full cycle, new moon to new moon, takes about 29.5 days."],
+    m:["Why do we always see the same side of the Moon?",["It spins exactly once each time it circles Earth","It doesn't spin at all","The far side is too dark to see","Earth blocks the other side"],"This is called <b>tidal locking</b>: Earth's pull slowed the Moon's spin until it matched its trip around us."],
+    h:["What mainly causes ocean tides on Earth?",["The Moon's gravity pulling on the oceans","Wind over the water","Heat from Earth's core","Rain and rivers"],"The Sun helps too. When the Sun and Moon line up you get extra-big <b>spring tides</b>, which have nothing to do with the season."]}},
+{n:"Saturn Model",e:"🪐",s:"space",h:["Something near me wears jewelry made of ice.","I'm close to something that would float in a big enough bathtub."],
+ q:{e:["Which planet is famous for its big, bright rings?",["Saturn","Mars","Venus","Mercury"],"Saturn's rings are mostly chunks of <b>ice</b> and rock, from dust-sized bits to pieces as big as a house."],
+    m:["Which is the largest planet in our solar system?",["Jupiter","Saturn","Neptune","Earth"],"Jupiter is so big that more than 1,300 Earths could fit inside it."],
+    h:["Saturn is less dense than which of these?",["Water","Ice-cold air","Sand","Iron"],"<b>Density</b> means how tightly packed something's stuff is. Saturn's is lower than water's, so in a giant enough tub, it would float."]}},
+{n:"Microscope",e:"🔬",s:"science",h:["I'm close to something that makes the tiny look huge.","Something near me once found life in a drop of pond water."],
+ q:{e:["What does a microscope do?",["Makes tiny things look bigger","Makes far-away things look closer","Measures temperature","Records sound"],"The first microscopes were made around 1600 by eyeglass makers in the Netherlands."],
+    m:["Who was the first person to see bacteria through a microscope?",["Antonie van Leeuwenhoek","Isaac Newton","Louis Pasteur","Galileo"],"In the 1670s, a Dutch cloth merchant ground his own lenses and spotted tiny living things he called 'little animals.'"],
+    h:["Why can't a regular light microscope show you most viruses?",["Viruses are smaller than light waves themselves","Viruses are see-through","Viruses move too fast","Viruses only show up in the dark"],"Most viruses are too small for light to show clearly, so scientists use an <b>electron microscope</b>, which uses beams of electrons instead of light. The first was built in 1931."]}},
+{n:"Magnet",e:"🧲",s:"science",h:["Something near me has two ends that never agree.","I'm close to something that loves the fridge door."],
+ q:{e:["Which of these will a magnet pick up?",["A steel paper clip","A plastic spoon","An aluminum can","A wooden pencil"],"Magnets pull on iron and steel. Aluminum, copper, plastic and wood don't feel the pull."],
+    m:["What happens when you push two north ends of magnets together?",["They push each other away","They snap together","Nothing happens","They lose their magnetism"],"Like ends <b>repel</b> (push apart) and opposite ends <b>attract</b> (pull together)."],
+    h:["A compass needle points north because Earth itself acts like what?",["A giant magnet","A giant battery","A giant antenna","A giant spinning top"],"Melted iron swirling in Earth's outer <b>core</b> creates a magnetic field, and Earth's magnetic north pole slowly wanders over time."]}},
+{n:"Test Tubes",e:"🧪",s:"science",h:["Something near me is made of glass and loves a good mix.","I'm close to something that bubbles when things get interesting."],
+ q:{e:["At sea level, water boils at what temperature?",["212°F","100°F","180°F","300°F"],"212°F is the same as 100°C. Up in the mountains, water boils at a lower temperature because there's less air pressing down."],
+    m:["Which gas do you breathe out more of than you breathe in?",["Carbon dioxide","Oxygen","Helium","Hydrogen"],"Your body makes <b>carbon dioxide</b> as it uses food for energy. Plants take it in and give back oxygen."],
+    h:["What does the pH scale measure?",["How acidic or basic something is","How heavy something is","How hot something is","How much pressure something is under"],"The <b>pH</b> scale runs from 0 to 14, and 7 is neutral. Lemon juice is around 2 (acidic); baking soda in water is a little above 8 (basic)."]}},
+{n:"DNA Model",e:"🧬",s:"science",h:["I'm close to something shaped like a twisted ladder.","Something near me holds the instructions for making you."],
+ q:{e:["What's inside nearly every cell of your body that carries your genetic instructions?",["DNA","Blood","Calcium","Salt"],"Uncoiled, the DNA from just one of your cells would stretch about 6 feet long."],
+    m:["What shape is DNA?",["A double helix, like a twisted ladder","A perfect circle","A cube","A straight line"],"James Watson and Francis Crick described the <b>double helix</b> in 1953, using X-ray images made by Rosalind Franklin."],
+    h:["About how much of their DNA do humans share with chimpanzees?",["About 98%","About 50%","About 75%","100%"],"That small leftover difference is enough to change brains, bodies and behavior in big ways."]}},
+{n:"Floppy Disk",e:"💾",s:"tech",h:["Something near me still shows up every time you save.","I'm close to something with a memory, but not much of one."],
+ q:{e:["What was a floppy disk used for?",["Storing computer files","Playing music","Cleaning screens","Charging batteries"],"Floppy disks are long gone, but their picture still lives on as the <b>Save</b> icon."],
+    m:["About how much could a classic 3.5-inch floppy disk hold?",["1.44 megabytes","1 gigabyte","100 megabytes","10 kilobytes"],"That's less than one photo from a modern phone. A <b>megabyte</b> is about a million bytes of data."],
+    h:["Why was it called 'floppy' when the 3.5-inch kind had a hard plastic case?",["The thin magnetic disk inside could bend","It flopped out of the drive","It was named after its inventor","It was a brand name"],"Earlier 8-inch and 5¼-inch disks were bendy all over. The name stuck even after the case got stiff."]}},
+{n:"Rotary Phone",e:"☎️",s:"tech",h:["Something near me used to ring and hang on the wall.","I'm close to something with a dial nobody spins anymore."],
+ q:{e:["Who is usually credited with inventing the telephone?",["Alexander Graham Bell","Thomas Edison","Ben Franklin","Henry Ford"],"Bell got his telephone patent in 1876 and made the first call to his assistant, Thomas Watson."],
+    m:["On old rotary phones, which number took the longest to dial?",["0","1","5","9"],"Each number sent that many clicks down the line, and 0 sent ten. Spinning the <b>rotary dial</b> back for a 0 took the longest."],
+    h:["Why does a phone keypad have 1-2-3 on top while a calculator has 7-8-9?",["Phone company testing found people dialed faster with 1-2-3 on top","A patent fight forced the change","It was a random choice","Calculators were invented after phones"],"Calculators borrowed their layout from older adding machines. Bell Labs tested phone layouts in the 1950s and found 1-2-3 on top worked better."]}},
+{n:"Laptop",e:"💻",s:"tech",h:["I'm close to something with a brain made of sand.","Something near me can reach the whole world without leaving the room."],
+ q:{e:["Where does the laptop get its name?",["It's small enough to use on your lap","It was invented by a man named Lapp","It folds in 'laps'","It was first sold in Lapland"],"Early portable computers weighed 20+ pounds. The first true <b>laptops</b> (computers light enough to rest on your knees) arrived in the 1980s."],
+    m:["What does a computer's CPU do?",["Does the thinking and calculating","Stores photos forever","Keeps the computer cool","Shows the picture on screen"],"The <b>CPU</b>, or central processing unit, is the computer's brain. It's made from silicon, which comes from sand."],
+    h:["Why does a laptop get warm when you use it?",["Its chips turn some of their electricity into heat","The screen heats up like a light bulb","The battery is slowly burning","The fan blows in warm air"],"Billions of tiny switches flip every second inside the chip. That work makes heat, so a fan and a <b>heat sink</b> (metal fins that soak up heat) carry it away."]}},
+{n:"Game Controller",e:"🎮",s:"tech",h:["Something near me has buttons for fun, not work.","I'm close to something whose great-grandparent was born in a science lab."],
+ q:{e:["The early arcade hit Pong was a video game version of what?",["Table tennis","Soccer","Golf","Bowling"],"Atari released Pong in 1972. Two paddles and a bouncing dot started an industry."],
+    m:["Which company made the original Game Boy?",["Nintendo","Sega","Atari","Sony"],"The Game Boy came out in 1989 and sold over 100 million units, counting the Game Boy Color."],
+    h:["One of the first video games, 'Tennis for Two' (1958), was made where?",["A U.S. government science lab","A toy company","A college dorm room","A TV studio"],"Physicist William Higinbotham built it at Brookhaven National Laboratory to entertain visitors on an <b>oscilloscope</b>, a screen for showing electrical signals."]}},
+{n:"Dinosaur Fossil",e:"🦴",s:"history",h:["Something near me is older than every book in this room.","I'm close to something that used to have teeth and a tail."],
+ q:{e:["What is a fossil?",["Remains or traces of ancient life preserved in rock","A very old coin","A type of crystal","A cave drawing"],"Most <b>fossils</b> form when a plant or animal gets buried quickly in mud that slowly turns to stone."],
+    m:["T. rex lived closer in time to which of these?",["Us humans","Stegosaurus","Both the same","Neither"],"Stegosaurus died out about 80 million years before T. rex showed up. T. rex lived about 66 million years ago."],
+    h:["What most likely wiped out the dinosaurs 66 million years ago?",["An asteroid hitting Earth","A long ice age","A dinosaur disease","Cavemen hunting them"],"The impact left a crater about 110 miles wide in Mexico. Not every dinosaur died out, though: <b>birds</b> are living dinosaurs."]}},
+{n:"Hourglass",e:"⏳",s:"history",h:["Something near me runs out but can always start over.","I'm close to something that counts without numbers."],
+ q:{e:["What does an hourglass measure?",["Time","Weight","Distance","Temperature"],"Sailors used sand glasses to keep track of time and work shifts at sea."],
+    m:["Why is an hourglass pinched so narrow in the middle?",["So the sand flows through at a slow, steady rate","To make it easier to hold","To keep the glass from breaking","So the sand stays dry"],"The narrow <b>neck</b> (the thin middle passage) controls the flow, so the same amount of sand always takes the same amount of time."],
+    h:["Why did sailors need very accurate clocks to know where they were?",["To figure out how far east or west they were","To know when to eat","To time the tides","To measure wind speed"],"Every hour of difference from home time equals 15 degrees of <b>longitude</b> (east-west position). John Harrison's sea clocks solved this in the 1700s."]}},
+{n:"Quill & Ink",e:"🪶",s:"history",h:["Something near me was once part of a bird.","I'm close to something that signed famous papers."],
+ q:{e:["Before pens, people often wrote with feathers called what?",["Quills","Plumes","Nibs","Wands"],"Goose feathers were a favorite. Writers sharpened the tip with a small knife, which is where the word <b>penknife</b> comes from."],
+    m:["In which city was the Declaration of Independence adopted?",["Philadelphia","Boston","New York","Washington, D.C."],"It was adopted on July 4, 1776, but most of the signatures were added on August 2."],
+    h:["What was early paper in Europe often made from?",["Old cotton and linen rags","Tree wood","Leather","Tree bark"],"Rag paper was strong and lasted centuries. Cheap paper made from <b>wood pulp</b> didn't take over until the mid-1800s."]}},
+{n:"Old Coin",e:"🪙",s:"history",h:["Something near me has two faces.","I'm close to something with a ridged edge and a story."],
+ q:{e:["Whose face is on the U.S. penny?",["Abraham Lincoln","George Washington","Ben Franklin","Thomas Jefferson"],"Lincoln has been on the penny since 1909, the 100th anniversary of his birth."],
+    m:["Which ancient people are often credited with making the first coins?",["The Lydians, in what's now Turkey","The Romans","The Vikings","The Aztecs"],"Around 600 BC, the Lydians stamped coins from <b>electrum</b>, a natural mix of gold and silver."],
+    h:["Why do many coins have ridges around the edge?",["To stop people shaving off precious metal","To help blind people count them","To make them roll better","Just for decoration"],"Those ridges are called <b>reeding</b>. Isaac Newton, while running England's Royal Mint, went after coin clippers."]}},
+{n:"Potted Plant",e:"🪴",s:"nature",h:["Something near me eats sunlight for breakfast.","I'm close to something that drinks from the bottom up."],
+ q:{e:["What do plants take from the air to make their food?",["Carbon dioxide","Oxygen","Helium","Smoke"],"Plants use sunlight, water and carbon dioxide to make sugar. That process is <b>photosynthesis</b>."],
+    m:["Why are most plants green?",["A substance called chlorophyll reflects green light","They soak up green from the soil","Green keeps them cool","Rain makes them green"],"<b>Chlorophyll</b> soaks up red and blue light for energy and bounces green light back to your eyes."],
+    h:["About how much of Earth's oxygen comes from tiny ocean plants?",["About half","About 5%","Almost none","All of it"],"These floating plants are called <b>phytoplankton</b>. They're so small that thousands could fit in a teaspoon of seawater."]}},
+{n:"Seashell",e:"🐚",s:"nature",h:["Something near me used to be somebody's house.","I'm close to something that only pretends to hold the ocean."],
+ q:{e:["What kind of animals make most seashells?",["Snails, clams and their relatives","Fish","Crabs","Sea turtles"],"Shell-makers are called <b>mollusks</b>. They build their shells from the inside and add to them as they grow."],
+    m:["When you hold a shell to your ear, what's that 'ocean' sound really?",["Noise around you echoing inside the shell","Trapped seawater","Your own heartbeat only","Old ocean sounds stored in the shell"],"The shell's curves bounce everyday background noise around, which makes it sound like waves."],
+    h:["Seashells are mostly made of what?",["Calcium carbonate","Bone","Glass","Keratin, like fingernails"],"<b>Calcium carbonate</b> is the same stuff found in chalk, limestone and antacid tablets."]}},
+{n:"Butterfly Frame",e:"🦋",s:"nature",h:["Something near me used to crawl before it could fly.","I'm close to something that tastes with its feet."],
+ q:{e:["What does a caterpillar turn into?",["A butterfly","A beetle","A bee","A dragonfly"],"The big change from caterpillar to butterfly is called <b>metamorphosis</b>."],
+    m:["Where do many North American monarch butterflies spend the winter?",["Mexico","Canada","Florida only","Brazil"],"No single monarch makes the whole round trip. It takes several generations to get there and back."],
+    h:["How do butterflies taste their food?",["With their feet","With their wings","With their antennae only","They can't taste"],"Taste sensors on their feet tell a butterfly whether a leaf is a good place to lay eggs."]}},
+{n:"Crystal Geode",e:"💎",s:"nature",h:["Something near me was squeezed for a very long time.","I'm close to something that sparkles but came from underground."],
+ q:{e:["What's the hardest natural mineral?",["Diamond","Quartz","Gold","Granite"],"Diamond is so hard that diamond-tipped blades are used to cut stone and concrete."],
+    m:["Diamonds are made of the same element as what?",["Pencil 'lead' (graphite)","Table salt","Glass","Aluminum foil"],"Both are pure <b>carbon</b>. The difference is how the atoms are arranged."],
+    h:["What are the three main types of rock?",["Igneous, sedimentary and metamorphic","Hard, soft and medium","Crystal, stone and pebble","Volcanic, river and ocean"],"<b>Igneous</b> rock forms from cooled lava, <b>sedimentary</b> from layers pressed together, and <b>metamorphic</b> from rock changed by heat and pressure."]}},
+{n:"Record Player",e:"💿",s:"music",h:["Something near me goes around and around, and you can hear it.","I'm close to something with one very long groove."],
+ q:{e:["How does a record player make sound?",["A needle rides tiny grooves and vibrates","A laser reads the record","Magnets inside the record hum","The record has a speaker inside"],"The wiggles in the <b>groove</b> make the needle shake, and those shakes become sound."],
+    m:["How fast does a full-size record album spin?",["33⅓ turns per minute","45 turns per minute","78 turns per minute","100 turns per minute"],"Smaller singles usually spin at 45, and very old records at 78. These speeds are measured in <b>RPM</b>, revolutions per minute."],
+    h:["Who invented the phonograph, the first machine to record and play back sound?",["Thomas Edison","Alexander Graham Bell","Nikola Tesla","Emile Berliner"],"Edison made it in 1877. One of his first recordings was him reciting 'Mary Had a Little Lamb.'"]}},
+{n:"Guitar",e:"🎸",s:"music",h:["Something near me has six reasons to sing.","I'm close to something with a hollow belly."],
+ q:{e:["How many strings does a standard guitar have?",["6","4","8","12"],"Bass guitars usually have 4 strings, and some guitars have 12 in pairs for a fuller sound."],
+    m:["What makes a guitar string play a higher note?",["A shorter vibrating length","A looser string","Strumming harder","A thicker string"],"Pressing a string against a <b>fret</b> shortens the part that vibrates, so it shakes faster and sounds higher."],
+    h:["Why does an acoustic guitar have a hollow body?",["To make the string vibrations louder","To make it lighter to carry","To store picks","To keep it in tune"],"The hollow body is a <b>sound box</b>. It vibrates along with the strings and pushes more air, which makes the sound bigger."]}},
+{n:"Piano Keys",e:"🎹",s:"music",h:["Something near me has keys but opens no doors.","I'm close to something with 88 ways to speak."],
+ q:{e:["How many keys does a standard piano have?",["88","52","64","100"],"That's 52 white keys and 36 black keys."],
+    m:["The piano's full name, 'pianoforte,' means what in Italian?",["Soft-loud","Big keys","Fast fingers","Wooden music"],"Earlier keyboards like the <b>harpsichord</b> couldn't get louder or softer by how hard you pressed. The piano could."],
+    h:["Is the piano a string instrument or a percussion instrument?",["Both: felt hammers strike strings","Only string","Only percussion","Neither, it's a keyboard family alone"],"Press a key and a felt <b>hammer</b> hits steel strings, so it's played like a drum but sounds like strings."]}},
+{n:"Trumpet",e:"🎺",s:"music",h:["Something near me needs buzzing lips to wake up.","I'm close to something loud and shiny."],
+ q:{e:["The trumpet belongs to which family of instruments?",["Brass","Woodwind","Strings","Percussion"],"Trombones, tubas and French horns are in the <b>brass</b> family too."],
+    m:["How does a trumpet player make a sound?",["By buzzing their lips into the mouthpiece","By blowing across a hole","By vibrating a reed","By pressing the valves only"],"The <b>valves</b> change the length of tubing the air travels through, and that changes the note."],
+    h:["If you uncoiled a trumpet's tubing, about how long would it be?",["About 4½ feet","About 1 foot","About 10 feet","About 20 feet"],"The tubing is wrapped up so it's easy to hold. Pressing the <b>valves</b> (the three buttons) sends air through extra loops of tube to change the note."]}},
+{n:"Baseball Glove",e:"⚾",s:"sports",h:["Something near me catches, but it isn't a net.","I'm close to something that works 90 feet at a time."],
+ q:{e:["How many players does one baseball team have on the field?",["9","11","10","7"],"That's a pitcher, a catcher, four infielders and three outfielders."],
+    m:["How far apart are the bases in Major League Baseball?",["90 feet","60 feet","100 feet","120 feet"],"The pitcher's rubber sits 60 feet, 6 inches from home plate."],
+    h:["Why does a curveball curve?",["Its spin makes air push harder on one side","It's thrown with a heavier ball","The pitcher's arm bends it","Wind from the crowd"],"That push from spin is called the <b>Magnus effect</b>. It also makes soccer balls and golf balls curve."]}},
+{n:"Basketball",e:"🏀",s:"sports",h:["Something near me first lived in a peach basket.","I'm close to something that bounces for a living."],
+ q:{e:["How many points is a shot from behind the arc worth?",["3","2","4","1"],"The NBA added the <b>three-point line</b> in 1979."],
+    m:["What did the first basketball hoops look like?",["Peach baskets","Metal rings","Fishing nets","Buckets"],"Teacher James Naismith invented the game in 1891 so his students had something to play indoors in winter."],
+    h:["Why does a basketball bounce lower in cold weather?",["Cold air inside shrinks, lowering the pressure","The rubber gets heavier","The floor gets softer","Cold makes the ball smaller on the outside"],"Air takes up less space when it's cold, so the ball has less <b>air pressure</b> (push) inside to spring back."]}},
+{n:"Football",e:"🏈",s:"sports",h:["Something near me isn't round but still gets thrown.","I'm close to something that flies best when it spins."],
+ q:{e:["How many points is a touchdown worth?",["6","7","3","5"],"The extra point kick afterward is how teams get to 7."],
+    m:["How long is an NFL field from goal line to goal line?",["100 yards","120 yards","80 yards","110 yards"],"Add the two 10-yard end zones and the whole field is 120 yards."],
+    h:["Why do quarterbacks throw a spiral?",["Spinning keeps the ball steady in the air","It looks better on TV","It makes the ball lighter","It's required by the rules"],"A spinning ball resists wobbling, the same way a top stays up. That's called <b>gyroscopic stability</b>."]}},
+{n:"Tennis Racket",e:"🎾",s:"sports",h:["Something near me says 'love' but means nothing.","I'm close to something with strings that plays no music."],
+ q:{e:["In tennis, what's a score of zero called?",["Love","Nil","Zip","Blank"],"No one knows for sure why, but zero has been called <b>love</b> in tennis for well over a century."],
+    m:["Which major tennis tournament is played on grass?",["Wimbledon","The French Open","The U.S. Open","The Australian Open"],"Wimbledon in London has been played on grass since 1877."],
+    h:["Tennis scoring goes 15, 30, 40. One popular theory for why?",["Scores were once kept on a clock face","It matches old coin values","It's a random tradition","It counts steps on the court"],"In the clock theory, 45 got shortened to 40 to make it easier to say. Historians still debate it."]}},
+{n:"Light Bulb",e:"💡",s:"inventions",h:["Something near me had a bright idea.","I'm close to something that gets hot when it works."],
+ q:{e:["Who is famous for making a long-lasting light bulb?",["Thomas Edison","Ben Franklin","Henry Ford","Alexander Graham Bell"],"Others made bulbs before him, but Edison's team made one that lasted long enough to be practical, in 1879."],
+    m:["Why is there no regular air inside an old-fashioned light bulb?",["Oxygen would make the glowing wire burn up","Air would make it too bright","Air is too heavy","To make it float"],"The thin glowing wire, called the <b>filament</b>, would burn out fast if oxygen could reach it."],
+    h:["Why are LED bulbs so much more efficient than old-style bulbs?",["Old bulbs turn most of their energy into heat","LEDs use stronger electricity","LEDs are brighter colors","Old bulbs leaked electricity"],"An old-style bulb turns about 90% of its energy into <b>heat</b>, not light. LEDs waste far less."]}},
+{n:"Kite",e:"🪁",s:"inventions",h:["Something near me dances on the wind.","I'm close to something that once asked a storm a question."],
+ q:{e:["What holds a flying kite up in the sky?",["Wind pushing up under it","Helium inside it","Magnets in the string","The kite flapping"],"Moving air pushes against the tilted kite and creates <b>lift</b>, an upward push, while the string keeps it from blowing away."],
+    m:["Ben Franklin's famous kite experiment was about what?",["Lightning and electricity","Wind speed","Bird flight","Rain clouds"],"In 1752, Franklin's kite helped show that lightning is <b>electricity</b>."],
+    h:["Kites were first flown in which country, more than 2,000 years ago?",["China","Egypt","Greece","Mexico"],"Early Chinese kites were made of silk and bamboo. Some were used to send <b>signals</b> (messages seen from far away)."]}},
+{n:"Camera",e:"📷",s:"inventions",h:["Something near me can freeze a moment.","I'm close to something with an eye that blinks fast."],
+ q:{e:["Before digital cameras, what did you need to take pictures?",["Film","A memory card","A battery pack","A computer"],"Film had to be developed with chemicals before you could see your photos."],
+    m:["The word 'camera' comes from 'camera obscura.' What does that mean?",["Dark room","Bright picture","Magic box","Glass eye"],"A <b>camera obscura</b> is a dark room with a tiny hole that lets in light and projects the outside scene upside down."],
+    h:["The oldest surviving photograph, from the 1820s, needed how long to take?",["Hours, maybe even days","About a second","About a minute","Exactly one hour"],"Joseph Nicéphore Niépce captured the view from his window. Light had to hit his plate for a very long time to make an image."]}},
+{n:"Bicycle",e:"🚲",s:"inventions",h:["Something near me goes nowhere unless you push.","I'm close to something that balances better when it's moving."],
+ q:{e:["When you pedal a bike, what carries the power to the back wheel?",["The chain","The handlebars","The brakes","The kickstand"],"The chain links the pedals' gear to the back wheel's gear. Changing gears makes pedaling easier or harder."],
+    m:["Early bikes with a huge front wheel were called what?",["Penny-farthings","Boneshakers","Tall riders","Big wheels"],"The name came from two British coins, a big penny and a small farthing, that looked like the two wheels side by side."],
+    h:["Why is a moving bike easier to balance than a still one?",["Spinning wheels and steering help keep it upright","The rider gets lighter","The tires get harder","Wind pushes it upright"],"Spinning wheels and the way the front wheel steers itself both help. Scientists still study exactly how it all works together."]}},
+{n:"Satellite",e:"🛰️",s:"space",h:["Something near me never stops falling but never lands.","I'm close to something that circles us way up high."],
+ q:{e:["What was the name of the first satellite people launched into space, in 1957?",["Sputnik","Apollo","Voyager","Hubble"],"Sputnik 1 was about the size of a beach ball. It sent out a simple <b>radio signal</b> (a beep anyone with a radio could hear) as it circled Earth."],
+    m:["Why doesn't a satellite fall back down to Earth?",["It moves sideways so fast that it keeps falling around Earth","There's no gravity in space","It floats on the air","Rockets keep pushing it up"],"That never-ending fall around a planet is called an <b>orbit</b>. Satellites close to Earth zip along at about 17,500 mph."],
+    h:["Why do GPS satellites carry extremely precise clocks?",["Your location comes from tiny differences in when their signals arrive","To set the time on your phone","To know when to send weather reports","To count how long they've been in space"],"A timing error of just one millionth of a second would put you about 1,000 feet off. Your phone compares signals from several satellites to <b>triangulate</b> (pin down) where you are."]}},
+{n:"Meteorite",e:"☄️",s:"space",h:["Something near me fell out of the sky.","I'm close to a rock that took a very long trip."],
+ q:{e:["What do we call a space rock that lands on Earth?",["A meteorite","A comet","A satellite","A moon"],"The streak of light in the sky is a <b>meteor</b> (a 'shooting star'). Only a piece that survives the trip and lands is a meteorite."],
+    m:["What makes a shooting star glow?",["It heats up rushing through the air","It reflects moonlight","It's a real star falling","It's full of electricity"],"Most shooting stars are no bigger than a grain of sand. <b>Friction</b> (rubbing) with the air heats them until they glow and burn up."],
+    h:["About how old are most meteorites?",["About 4.5 billion years","About 4,500 years","About 45 million years","About 450 million years"],"Most meteorites are leftovers from when the <b>solar system</b> (the Sun and its planets) first formed, so they're about as old as Earth."]}},
+{n:"Thermometer",e:"🌡️",s:"science",h:["Something near me rises when things heat up.","I'm close to something that reads the room."],
+ q:{e:["What does a thermometer measure?",["Temperature","Weight","Air pressure","Humidity"],"Old-style thermometers use a liquid that <b>expands</b> (takes up more space) when it warms, so it climbs up the tube."],
+    m:["At what temperature do Fahrenheit and Celsius show the same number?",["−40 degrees","0 degrees","32 degrees","100 degrees"],"At −40, the two scales finally meet. It's one of the few numbers where you don't need to <b>convert</b> (switch from one scale to the other)."],
+    h:["When Anders Celsius created his scale in 1742, what did 0 stand for?",["Water boiling","Water freezing","Body temperature","The coldest winter day"],"Celsius first had it upside down: 0 for boiling and 100 for freezing. It was flipped after his death into the <b>Celsius scale</b> we use today."]}},
+{n:"Atom Model",e:"⚛️",s:"science",h:["Something near me is mostly empty space.","I'm close to something with a tiny center and a busy cloud around it."],
+ q:{e:["What are the tiny building blocks that everything is made of?",["Atoms","Cells","Crystals","Pixels"],"Everything you can touch, from air to your own body, is made of <b>atoms</b>, far too small to see even with a regular microscope."],
+    m:["What is at the center of an atom?",["The nucleus","An electron","A molecule","A cell"],"The <b>nucleus</b> (the atom's tiny, heavy center) holds protons and neutrons, while electrons zip around it."],
+    h:["If an atom's nucleus were the size of a marble, the whole atom would be about as big as what?",["A football stadium","A basketball","A car","A house"],"That's why atoms are said to be mostly empty space. Nearly all of an atom's <b>mass</b> (its weight) is packed into that tiny center."]}},
+{n:"Smartphone",e:"📱",s:"tech",h:["Something near me fits a whole computer in your pocket.","I'm close to something with a glass face that knows your touch."],
+ q:{e:["What do you call a phone screen you tap and swipe on?",["A touchscreen","A keypad","A monitor","A dial pad"],"Most phone screens sense the tiny electrical charge in your fingertip. That's called a <b>capacitive</b> (charge-sensing) touchscreen."],
+    m:["In what year did the first iPhone go on sale?",["2007","2001","2010","1999"],"The first iPhone combined a phone, a music player and the internet in one device, helping make the <b>smartphone</b> (a phone that's also a computer) an everyday tool."],
+    h:["A modern smartphone has far more computing power than the computer that guided which 1969 mission?",["The Apollo 11 Moon landing","The first space shuttle flight","The first satellite launch","The Hubble telescope launch"],"The Apollo Guidance Computer had about 4 kilobytes of <b>memory</b> (space to hold information). Today's phones have millions of times more."]}},
+{n:"Radio",e:"📻",s:"tech",h:["Something near me catches invisible waves.","I'm close to something that talks without a face."],
+ q:{e:["What does a radio pick up out of the air?",["Radio waves","Sound waves","Light beams","Wind"],"<b>Radio waves</b> are invisible waves that travel at the speed of light. The radio turns them back into sound."],
+    m:["Who is often credited with sending the first radio signals across the Atlantic Ocean, in 1901?",["Guglielmo Marconi","Thomas Edison","Alexander Graham Bell","Nikola Tesla"],"Marconi's signal traveled from England to Canada with no wires at all, which is why early radio was called <b>wireless</b>."],
+    h:["What does the 'FM' in FM radio stand for?",["Frequency modulation","Fast music","Far message","Fixed microphone"],"<b>Modulation</b> means changing a wave to carry sound. FM changes how fast the wave wiggles, which is why it usually sounds clearer than AM."]}},
+{n:"Compass",e:"🧭",s:"history",h:["Something near me always knows which way is north.","I'm close to something sailors trusted with their lives."],
+ q:{e:["Which direction does a compass needle point?",["North","South","East","Up"],"The needle is a tiny <b>magnet</b> (something that pulls on iron), and Earth acts like a giant one, so the needle swings to line up north and south."],
+    m:["Where was the magnetic compass first used, over 900 years ago?",["China","Egypt","Greece","England"],"Chinese sailors were using compasses to find their way at sea by around the 1100s. Before that, people relied on the Sun and stars for <b>navigation</b> (finding your way)."],
+    h:["Does a compass point to the true North Pole?",["No, it points to magnetic north, which is in a different spot and slowly moves","Yes, always exactly","Only in summer","Only near the equator"],"The gap between true north and magnetic north is called <b>declination</b>. Hikers and pilots adjust for it to stay on course."]}},
+{n:"Scroll",e:"📜",s:"history",h:["Something near me unrolls to tell its story.","I'm close to something written long before books had pages."],
+ q:{e:["Before books with pages, many writings were kept on long rolled-up sheets called what?",["Scrolls","Banners","Posters","Maps"],"A <b>scroll</b> is a long strip of writing material rolled around a stick. You unroll it as you read."],
+    m:["Ancient Egyptians made their scrolls from a river plant called what?",["Papyrus","Bamboo","Cotton","Ivy"],"Strips of the papyrus plant were pressed together into sheets. Our word <b>paper</b> comes from 'papyrus.'"],
+    h:["What's the name for the first books with pages bound on one side, which slowly replaced scrolls?",["A codex","A folio","A ledger","A tablet"],"A <b>codex</b> let readers flip straight to any page instead of unrolling a long scroll. The Romans helped make it popular around 2,000 years ago."]}},
+{n:"Sunflower",e:"🌻",s:"nature",h:["Something near me follows the Sun when it's young.","I'm close to something with a face full of seeds."],
+ q:{e:["Which part of a sunflower do people snack on?",["The seeds","The petals","The roots","The stem"],"One big sunflower head can hold well over a thousand seeds, each one able to grow a new plant. That makes it a <b>seed head</b> (a flower packed with seeds)."],
+    m:["Young sunflowers turn during the day to face what?",["The Sun","The wind","Other sunflowers","Water"],"Following the Sun across the sky is called <b>heliotropism</b> ('sun-turning'). Grown sunflowers stop and mostly face east."],
+    h:["The seeds in a sunflower head are arranged in spirals that follow which famous number pattern?",["The Fibonacci sequence","Prime numbers","The times tables","Pi"],"In the <b>Fibonacci sequence</b> (1, 1, 2, 3, 5, 8…) each number is the sum of the two before it. The pattern packs in as many seeds as possible."]}},
+{n:"Beehive",e:"🐝",s:"nature",h:["Something near me buzzes with workers.","I'm close to something sweet made one drop at a time."],
+ q:{e:["What do honeybees make in their hive?",["Honey","Milk","Silk","Sugar cubes"],"Bees turn flower <b>nectar</b> (the sugary liquid inside flowers) into honey and store it to eat through the winter."],
+    m:["How do honeybees tell each other where to find flowers?",["They do a special dance","They leave a trail of honey","They buzz a song","They draw a map with wax"],"The <b>waggle dance</b> tells other bees which direction to fly and how far to go, using the Sun as a guide."],
+    h:["What shape are the little cells in a honeycomb?",["Hexagons","Circles","Squares","Triangles"],"<b>Hexagons</b> (six-sided shapes) fit together with no gaps and use the least wax to hold the most honey."]}},
+{n:"Violin",e:"🎻",s:"music",h:["Something near me sings when a bow slides across it.","I'm close to something tucked under a chin when it plays."],
+ q:{e:["What do you draw across a violin's strings to play it?",["A bow","A pick","A drumstick","A brush"],"Drawing the <b>bow</b> across a string makes it vibrate, and the violin's wooden body makes that sound louder."],
+    m:["How many strings does a violin have?",["4","6","5","8"],"The four strings are tuned G, D, A and E. The violin is the smallest and highest-pitched member of the <b>string family</b>."],
+    h:["What are violin bows traditionally strung with?",["Horsehair","Nylon fishing line","Cotton thread","Steel wire"],"Players rub the hair with <b>rosin</b>, a sticky tree resin, so it grips the strings and makes them sing."]}},
+{n:"Drum",e:"🥁",s:"music",h:["Something near me keeps the beat.","I'm close to something that gets hit for a living."],
+ q:{e:["Drums belong to which family of instruments?",["Percussion","Brass","Woodwind","Strings"],"<b>Percussion</b> instruments make sound when you hit, shake or scrape them."],
+    m:["What's the name of the stretched part of a drum that you hit?",["The drumhead","The rim","The shell","The pedal"],"Drumheads were once made of animal skin. Today most are plastic, stretched tight so they <b>vibrate</b> (shake quickly) when struck."],
+    h:["Why does a big drum sound deeper than a small one?",["Its larger drumhead vibrates more slowly","It's made of thicker wood","It's hit harder","It has more air holes"],"Slower vibrations make a lower <b>pitch</b> (how high or low a sound is). That's why bass drums boom and snare drums snap."]}},
+{n:"Soccer Ball",e:"⚽",s:"sports",h:["Something near me gets kicked around.","I'm close to something wearing black and white patches."],
+ q:{e:["In soccer, which player is allowed to use their hands?",["The goalkeeper","The captain","The striker","The referee"],"Inside their own penalty area, the <b>goalkeeper</b> can catch and throw the ball. Everyone else plays with feet, legs, chest and head."],
+    m:["How many players does each soccer team have on the field?",["11","9","10","12"],"That's 10 field players plus a goalkeeper. Soccer is the most popular sport in the world, called <b>football</b> almost everywhere outside the U.S."],
+    h:["The classic soccer ball is stitched from 12 pentagons and 20 of which other shape?",["Hexagons","Squares","Triangles","Octagons"],"That pattern is a <b>truncated icosahedron</b>, a shape that's close to round but made of flat panels."]}},
+{n:"Hockey Stick",e:"🏒",s:"sports",h:["Something near me is at home on the ice.","I'm close to something that shoots a frozen disk."],
+ q:{e:["What do hockey players hit with their sticks?",["A puck","A ball","A shuttlecock","A stone"],"A hockey <b>puck</b> is a hard rubber disk about 1 inch thick and 3 inches across."],
+    m:["Why are hockey pucks frozen before a game?",["So they bounce less and slide more smoothly","To make them heavier","So players can see them better","To keep them from melting the ice"],"Frozen rubber is less <b>bouncy</b> (springy), so the puck stays flat on the ice instead of hopping around."],
+    h:["What is the trophy for the NHL champions called?",["The Stanley Cup","The Lombardi Trophy","The Larry O'Brien Trophy","The Commissioner's Trophy"],"It's named for Lord Stanley, who donated it in 1892. Every champion's names are engraved on it, making it a <b>trophy</b> that grows over time."]}},
+{n:"Battery",e:"🔋",s:"inventions",h:["Something near me stores power for later.","I'm close to something with a plus side and a minus side."],
+ q:{e:["What does a battery store?",["Energy to make electricity","Water","Light","Air"],"A battery keeps energy ready to go, so your remote, phone or flashlight works with no cord. It has a <b>positive</b> (+) end and a <b>negative</b> (−) end."],
+    m:["The word 'volt' is named after the inventor of the first battery. Who was he?",["Alessandro Volta","Thomas Edison","James Watt","Michael Faraday"],"Volta built his 'voltaic pile' in 1800 from stacked metal disks and salty paper. A <b>volt</b> measures how hard electricity pushes."],
+    h:["Where does a battery's electricity come from?",["A chemical reaction inside it","Tiny magnets spinning","Sunlight stored inside","Static from the case"],"Chemicals inside the battery react and free up <b>electrons</b> (tiny charged particles), which flow out through your device as electric current."]}},
+{n:"Alarm Clock",e:"⏰",s:"inventions",h:["Something near me rings when you least want it to.","I'm close to something with two bells on top."],
+ q:{e:["What does an alarm clock do?",["Wakes you up at a set time","Measures the temperature","Plays the radio only","Counts your steps"],"You set the <b>alarm</b> (a sound signal) for a chosen time, and the clock rings, beeps or buzzes when that time comes."],
+    m:["Before alarm clocks were common, some workers paid a 'knocker-up' to do what?",["Tap on their window to wake them","Cook their breakfast","Light their stove","Walk them to work"],"In Britain and Ireland, knocker-ups used long poles to tap on windows. It was an early wake-up <b>service</b> (a paid job done for others)."],
+    h:["Clock hands move 'clockwise' because they copy what?",["The shadow on a sundial in the Northern Hemisphere","The way water drains","The spin of the Moon","The direction of writing"],"Early clockmakers in Europe copied the way a <b>sundial</b>'s shadow moves, and that direction became 'clockwise.'"]}}
+];
+
+const LVL={e:"Easy",m:"Medium",h:"Hard",x:"Mix It Up"};
+const SCENE="<svg viewBox=\"0 0 1600 900\" preserveAspectRatio=\"xMidYMid slice\"><defs><pattern id=\"wp\" width=\"80\" height=\"80\" patternUnits=\"userSpaceOnUse\"><rect width=\"80\" height=\"80\" fill=\"#5c2731\"/><path d=\"M0 0v80\" stroke=\"#6a2f3a\" stroke-width=\"18\"/><circle cx=\"40\" cy=\"40\" r=\"4\" fill=\"#7a3a46\"/></pattern><linearGradient id=\"fl\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#7a4a28\"/><stop offset=\"1\" stop-color=\"#5a341b\"/></linearGradient><radialGradient id=\"glow\" cx=\".5\" cy=\".5\" r=\".5\"><stop offset=\"0\" stop-color=\"#ffe08a\" stop-opacity=\".55\"/><stop offset=\"1\" stop-color=\"#ffe08a\" stop-opacity=\"0\"/></radialGradient></defs>\n<rect width=\"1600\" height=\"620\" fill=\"url(#wp)\"/><rect y=\"590\" width=\"1600\" height=\"30\" fill=\"#3d1a1f\"/>\n<rect y=\"620\" width=\"1600\" height=\"280\" fill=\"url(#fl)\"/><g stroke=\"#4a2a15\" stroke-width=\"3\" opacity=\".6\"><path d=\"M0 680H1600M0 750H1600M0 830H1600\"/><path d=\"M200 620v60M700 620v60M1200 620v60M450 680v70M950 680v70M1400 680v70M300 750v80M800 750v80M1300 750v80\"/></g>\n<ellipse cx=\"760\" cy=\"820\" rx=\"380\" ry=\"62\" fill=\"#2f5d62\"/><ellipse cx=\"760\" cy=\"820\" rx=\"340\" ry=\"48\" fill=\"none\" stroke=\"#e8b04a\" stroke-width=\"5\" stroke-dasharray=\"14 10\"/>\n<rect x=\"560\" y=\"110\" width=\"300\" height=\"270\" rx=\"10\" fill=\"#1d3557\"/><rect x=\"560\" y=\"110\" width=\"300\" height=\"270\" rx=\"10\" fill=\"none\" stroke=\"#d9b38c\" stroke-width=\"16\"/><path d=\"M710 110v270M560 245h300\" stroke=\"#d9b38c\" stroke-width=\"10\"/><circle cx=\"790\" cy=\"170\" r=\"26\" fill=\"#f6f1d3\"/><g fill=\"#fff\"><circle cx=\"620\" cy=\"160\" r=\"3\"/><circle cx=\"660\" cy=\"210\" r=\"2.5\"/><circle cx=\"820\" cy=\"300\" r=\"3\"/><circle cx=\"610\" cy=\"320\" r=\"2\"/></g><rect x=\"545\" y=\"378\" width=\"330\" height=\"18\" rx=\"4\" fill=\"#c8a07a\"/>\n<rect x=\"985\" y=\"170\" width=\"270\" height=\"160\" rx=\"8\" fill=\"#111\"/><rect x=\"995\" y=\"180\" width=\"250\" height=\"140\" rx=\"3\" fill=\"#1c4f8a\"/><path d=\"M995 320l70-70 50 40 60-60 70 70v20H995z\" fill=\"#2d7bc4\"/><circle cx=\"1200\" cy=\"215\" r=\"16\" fill=\"#ffd166\"/><rect x=\"1100\" y=\"330\" width=\"40\" height=\"6\" fill=\"#222\"/><circle cx=\"1238\" cy=\"322\" r=\"2.5\" fill=\"#7fd08a\"/>\n<path d=\"M60 600l80-360 80 360M140 240v380\" stroke=\"#8a5a32\" stroke-width=\"12\" stroke-linecap=\"round\" fill=\"none\"/><rect x=\"60\" y=\"260\" width=\"160\" height=\"190\" rx=\"6\" fill=\"#f7f1e3\" stroke=\"#8a5a32\" stroke-width=\"6\"/><path d=\"M80 420c30-60 60-20 90-80s30 40 30 60\" stroke=\"#3a7bd5\" stroke-width=\"10\" fill=\"none\" stroke-linecap=\"round\"/><circle cx=\"110\" cy=\"310\" r=\"18\" fill=\"#ffc83d\"/><rect x=\"48\" y=\"460\" width=\"184\" height=\"14\" rx=\"4\" fill=\"#8a5a32\"/>\n<rect x=\"520\" y=\"548\" width=\"400\" height=\"26\" rx=\"6\" fill=\"#8a5a32\"/><rect x=\"530\" y=\"574\" width=\"380\" height=\"20\" fill=\"#6e4322\"/><rect x=\"540\" y=\"594\" width=\"22\" height=\"170\" fill=\"#6e4322\"/><rect x=\"878\" y=\"594\" width=\"22\" height=\"170\" fill=\"#6e4322\"/><rect x=\"740\" y=\"594\" width=\"150\" height=\"110\" rx=\"4\" fill=\"#7d4e2a\"/><circle cx=\"815\" cy=\"650\" r=\"7\" fill=\"#e8b04a\"/>\n<path d=\"M545 548l18-60\" stroke=\"#333\" stroke-width=\"7\"/><path d=\"M563 488l-34-26 30-24 34 26z\" fill=\"#2f6d4f\"/><ellipse cx=\"548\" cy=\"482\" rx=\"70\" ry=\"50\" fill=\"url(#glow)\"/>\n<rect x=\"250\" y=\"470\" width=\"230\" height=\"20\" rx=\"5\" fill=\"#8a5a32\"/><rect x=\"262\" y=\"490\" width=\"14\" height=\"130\" fill=\"#6e4322\"/><rect x=\"454\" y=\"490\" width=\"14\" height=\"130\" fill=\"#6e4322\"/><g transform=\"translate(-40 0)\"><rect x=\"300\" y=\"380\" width=\"130\" height=\"84\" rx=\"6\" fill=\"#222\"/><rect x=\"308\" y=\"388\" width=\"114\" height=\"66\" rx=\"2\" fill=\"#3a7bd5\"/><path d=\"M314 446h40M314 436h70M314 426h56\" stroke=\"#cfe3ff\" stroke-width=\"5\" stroke-linecap=\"round\"/><rect x=\"355\" y=\"464\" width=\"20\" height=\"8\" fill=\"#333\"/><rect x=\"315\" y=\"462\" width=\"100\" height=\"8\" rx=\"3\" fill=\"#444\"/></g><rect x=\"372\" y=\"455\" width=\"22\" height=\"15\" rx=\"7\" fill=\"#555\"/><g transform=\"translate(-60 70)\"><path d=\"M260 760V650q0-40 40-40h130q40 0 40 40v110\" fill=\"#2f6d4f\"/><rect x=\"240\" y=\"640\" width=\"40\" height=\"120\" rx=\"18\" fill=\"#285c43\"/><rect x=\"450\" y=\"640\" width=\"40\" height=\"120\" rx=\"18\" fill=\"#285c43\"/><rect x=\"270\" y=\"560\" width=\"190\" height=\"100\" rx=\"30\" fill=\"#337a58\"/><rect x=\"262\" y=\"660\" width=\"206\" height=\"40\" rx=\"12\" fill=\"#3d8a65\"/><rect x=\"270\" y=\"760\" width=\"14\" height=\"30\" fill=\"#3d1a1f\"/><rect x=\"446\" y=\"760\" width=\"14\" height=\"30\" fill=\"#3d1a1f\"/></g>\n<rect x=\"952\" y=\"580\" width=\"10\" height=\"200\" fill=\"#333\"/><ellipse cx=\"957\" cy=\"780\" rx=\"40\" ry=\"10\" fill=\"#333\"/><path d=\"M915 580h84l-18-70h-48z\" fill=\"#e8d3a8\"/><ellipse cx=\"957\" cy=\"570\" rx=\"110\" ry=\"80\" fill=\"url(#glow)\"/>\n<rect x=\"1010\" y=\"540\" width=\"220\" height=\"100\" rx=\"30\" fill=\"#b5523b\"/><rect x=\"990\" y=\"620\" width=\"260\" height=\"80\" rx=\"20\" fill=\"#c45f46\"/><rect x=\"975\" y=\"600\" width=\"50\" height=\"130\" rx=\"22\" fill=\"#a64a34\"/><rect x=\"1215\" y=\"600\" width=\"50\" height=\"130\" rx=\"22\" fill=\"#a64a34\"/><path d=\"M1120 545v85\" stroke=\"#a64a34\" stroke-width=\"5\"/><rect x=\"1005\" y=\"730\" width=\"16\" height=\"26\" fill=\"#3d1a1f\"/><rect x=\"1220\" y=\"730\" width=\"16\" height=\"26\" fill=\"#3d1a1f\"/><rect x=\"1270\" y=\"420\" width=\"64\" height=\"290\" rx=\"6\" fill=\"#2a1a12\"/><circle cx=\"1302\" cy=\"480\" r=\"20\" fill=\"#111\" stroke=\"#555\" stroke-width=\"4\"/><circle cx=\"1302\" cy=\"480\" r=\"7\" fill=\"#444\"/><circle cx=\"1302\" cy=\"600\" r=\"27\" fill=\"#111\" stroke=\"#555\" stroke-width=\"4\"/><circle cx=\"1302\" cy=\"600\" r=\"10\" fill=\"#444\"/><rect x=\"1258\" y=\"386\" width=\"88\" height=\"34\" rx=\"4\" fill=\"#bfc4c9\"/><rect x=\"1266\" y=\"394\" width=\"34\" height=\"14\" rx=\"2\" fill=\"#0d2a3a\"/><path d=\"M1270 401h26\" stroke=\"#5fe0ff\" stroke-width=\"3\"/><circle cx=\"1318\" cy=\"403\" r=\"8\" fill=\"#888\" stroke=\"#666\" stroke-width=\"2\"/><circle cx=\"1336\" cy=\"403\" r=\"4\" fill=\"#888\"/>\n<rect x=\"1340\" y=\"110\" width=\"240\" height=\"520\" rx=\"6\" fill=\"#6e4322\"/><rect x=\"1354\" y=\"124\" width=\"212\" height=\"492\" fill=\"#3d2414\"/><g fill=\"#8a5a32\"><rect x=\"1354\" y=\"270\" width=\"212\" height=\"14\"/><rect x=\"1354\" y=\"420\" width=\"212\" height=\"14\"/><rect x=\"1354\" y=\"570\" width=\"212\" height=\"14\"/></g><g><rect x=\"1362\" y=\"590\" width=\"14\" height=\"26\" fill=\"#3a7bd5\"/><rect x=\"1378\" y=\"586\" width=\"12\" height=\"30\" fill=\"#e8b04a\"/><rect x=\"1392\" y=\"592\" width=\"16\" height=\"24\" fill=\"#c0392b\"/><rect x=\"1530\" y=\"140\" width=\"14\" height=\"130\" fill=\"#2f6d4f\"/><rect x=\"1548\" y=\"150\" width=\"12\" height=\"120\" fill=\"#e8b04a\"/></g>\n<g transform=\"translate(1418 620)\"><path d=\"M18 108 Q18 236 82 236 Q128 236 128 150\" fill=\"none\" stroke=\"#c9961c\" stroke-width=\"30\" stroke-linecap=\"round\"/><ellipse cx=\"62\" cy=\"150\" rx=\"44\" ry=\"66\" fill=\"none\" stroke=\"#e0ad2e\" stroke-width=\"20\"/><path d=\"M98 160 L98 10 Q98 -24 46 -42 L178 -42 Q128 -24 128 10 L128 160 Z\" fill=\"#e8b830\" stroke=\"#b8860b\" stroke-width=\"4\"/><ellipse cx=\"112\" cy=\"-42\" rx=\"68\" ry=\"16\" fill=\"#f6d36a\" stroke=\"#b8860b\" stroke-width=\"4\"/><ellipse cx=\"112\" cy=\"-42\" rx=\"50\" ry=\"9\" fill=\"#6b4c0c\"/><path d=\"M110 0 L110 150\" stroke=\"#fff1b0\" stroke-width=\"5\" opacity=\".7\"/><g fill=\"#d9a520\" stroke=\"#8a6410\" stroke-width=\"2\"><rect x=\"4\" y=\"66\" width=\"13\" height=\"56\" rx=\"4\"/><rect x=\"20\" y=\"62\" width=\"13\" height=\"60\" rx=\"4\"/><rect x=\"36\" y=\"66\" width=\"13\" height=\"56\" rx=\"4\"/><rect x=\"52\" y=\"70\" width=\"13\" height=\"52\" rx=\"4\"/></g><g fill=\"#f2d27a\"><circle cx=\"10\" cy=\"60\" r=\"7\"/><circle cx=\"26\" cy=\"56\" r=\"7\"/><circle cx=\"42\" cy=\"60\" r=\"7\"/><circle cx=\"58\" cy=\"64\" r=\"7\"/></g><path d=\"M8 92 Q-28 84 -30 44\" fill=\"none\" stroke=\"#c9961c\" stroke-width=\"8\" stroke-linecap=\"round\"/><path d=\"M-38 40 L-22 40 L-26 28 L-34 28 Z\" fill=\"#cfd4d8\"/></g>\n<circle cx=\"470\" cy=\"170\" r=\"36\" fill=\"#f7f1e3\" stroke=\"#8a5a32\" stroke-width=\"8\"/><path d=\"M470 170V146M470 170l16 10\" stroke=\"#222\" stroke-width=\"5\" stroke-linecap=\"round\"/><circle cx=\"470\" cy=\"170\" r=\"4\" fill=\"#c0392b\"/><rect x=\"1388\" y=\"104\" width=\"24\" height=\"8\" fill=\"#8a5a32\"/><path d=\"M1400 104v-8\" stroke=\"#8a5a32\" stroke-width=\"5\"/><circle cx=\"1400\" cy=\"72\" r=\"26\" fill=\"#3a7bd5\"/><path d=\"M1384 60q10 6 6 18q12 4 18-6M1404 52q10 4 8 14\" fill=\"#6c8f5a\" stroke=\"#6c8f5a\" stroke-width=\"5\"/><path d=\"M1372 72a28 28 0 0 0 56 0\" fill=\"none\" stroke=\"#c8a07a\" stroke-width=\"4\"/><rect x=\"1480\" y=\"66\" width=\"80\" height=\"44\" fill=\"#c9a26b\" stroke=\"#9c7a48\" stroke-width=\"3\"/><rect x=\"1494\" y=\"36\" width=\"56\" height=\"30\" fill=\"#d8b47c\" stroke=\"#9c7a48\" stroke-width=\"3\"/><path d=\"M1520 66v44M1522 36v30\" stroke=\"#9c7a48\" stroke-width=\"3\"/><rect x=\"300\" y=\"502\" width=\"122\" height=\"118\" rx=\"8\" fill=\"#e3e9ee\" stroke=\"#aab4bd\" stroke-width=\"4\"/><path d=\"M300 540h122\" stroke=\"#aab4bd\" stroke-width=\"4\"/><rect x=\"404\" y=\"512\" width=\"8\" height=\"20\" rx=\"3\" fill=\"#8a949c\"/><rect x=\"404\" y=\"552\" width=\"8\" height=\"40\" rx=\"3\" fill=\"#8a949c\"/><rect x=\"314\" y=\"556\" width=\"40\" height=\"26\" rx=\"3\" fill=\"#ffd166\" transform=\"rotate(-6 334 569)\"/><rect x=\"1100\" y=\"736\" width=\"172\" height=\"14\" rx=\"4\" fill=\"#8a5a32\"/><rect x=\"1112\" y=\"750\" width=\"12\" height=\"110\" fill=\"#6e4322\"/><rect x=\"1248\" y=\"750\" width=\"12\" height=\"110\" fill=\"#6e4322\"/><rect x=\"1112\" y=\"806\" width=\"148\" height=\"10\" fill=\"#6e4322\"/><rect x=\"1112\" y=\"640\" width=\"148\" height=\"96\" rx=\"6\" fill=\"#7cc8ec\" fill-opacity=\".75\" stroke=\"#d5eef8\" stroke-width=\"4\"/><rect x=\"1106\" y=\"632\" width=\"160\" height=\"12\" rx=\"4\" fill=\"#222\"/><path d=\"M1116 664q18-6 36 0t36 0t36 0t32 0\" stroke=\"#fff\" stroke-width=\"3\" fill=\"none\" opacity=\".6\"/><rect x=\"1116\" y=\"718\" width=\"140\" height=\"14\" fill=\"#d9b38c\"/><path d=\"M1132 718q-8-26 4-48M1146 718q8-20 -2-40M1238 718q-10-30 6-52\" stroke=\"#2f8a4f\" stroke-width=\"6\" fill=\"none\" stroke-linecap=\"round\"/><g fill=\"#ff8a3d\"><ellipse cx=\"1180\" cy=\"690\" rx=\"14\" ry=\"8\"/><path d=\"M1166 690l-10-8v16z\"/><ellipse cx=\"1216\" cy=\"706\" rx=\"10\" ry=\"6\"/><path d=\"M1226 706l8-6v12z\"/></g><circle cx=\"1184\" cy=\"688\" r=\"2\" fill=\"#222\"/><circle cx=\"1212\" cy=\"704\" r=\"1.6\" fill=\"#222\"/><g fill=\"none\" stroke=\"#fff\" stroke-width=\"2\"><circle cx=\"1200\" cy=\"676\" r=\"4\"/><circle cx=\"1206\" cy=\"662\" r=\"3\"/></g><rect x=\"712\" y=\"782\" width=\"96\" height=\"20\" rx=\"3\" fill=\"#3a7bd5\"/><rect x=\"720\" y=\"764\" width=\"84\" height=\"18\" rx=\"3\" fill=\"#c0392b\"/><rect x=\"716\" y=\"748\" width=\"88\" height=\"16\" rx=\"3\" fill=\"#e8b04a\"/><rect x=\"726\" y=\"734\" width=\"70\" height=\"14\" rx=\"3\" fill=\"#2f6d4f\"/><g transform=\"translate(20 600)\"><path d=\"M70 160 Q20 80 0 40 M70 160 Q40 60 50 0 M70 160 Q90 50 120 10 M70 160 Q110 90 150 70 M70 160 Q60 90 20 100\" stroke=\"#2f6d4f\" stroke-width=\"5\" fill=\"none\"/><g fill=\"#3d8a65\"><ellipse cx=\"4\" cy=\"44\" rx=\"26\" ry=\"12\" transform=\"rotate(35 4 44)\"/><ellipse cx=\"50\" cy=\"6\" rx=\"12\" ry=\"30\"/><ellipse cx=\"118\" cy=\"16\" rx=\"26\" ry=\"12\" transform=\"rotate(-40 118 16)\"/><ellipse cx=\"146\" cy=\"72\" rx=\"26\" ry=\"11\" transform=\"rotate(-15 146 72)\"/><ellipse cx=\"24\" cy=\"98\" rx=\"24\" ry=\"11\" transform=\"rotate(15 24 98)\"/><ellipse cx=\"88\" cy=\"60\" rx=\"11\" ry=\"26\" transform=\"rotate(20 88 60)\"/><ellipse cx=\"34\" cy=\"60\" rx=\"11\" ry=\"24\" transform=\"rotate(-25 34 60)\"/></g><path d=\"M30 150 h84 l-10 110 h-64 z\" fill=\"#b5523b\"/><rect x=\"24\" y=\"144\" width=\"96\" height=\"16\" rx=\"4\" fill=\"#c45f46\"/></g></svg>";
+/* Desktop room: where each of the 16 spots sits (x%, y%) — easel, bookshelf, desk, computer desk, window sill, armchair, loveseat, rug, beside the tuba */
+const POS=[[8.75, 48.89], [87.81, 23.89], [95.0, 23.89], [87.81, 40.56], [95.0, 40.56], [87.81, 57.22], [38.75, 55.0], [47.5, 55.0], [27.2, 45.0], [44.38, 35.78], [18.75, 78.44], [66.25, 66.22], [73.75, 66.22], [37.5, 88.89], [56.25, 88.89], [80.62, 88.89], [22.56, 62.22], [80.62, 36.67], [70.0, 14.22], [65.0, 84.44]];
+/* Phone room: bird's-eye view of the study/lab, 20 spots (x%, y%) */
+const MSCENE="<svg viewBox=\"0 0 600 880\" preserveAspectRatio=\"none\"><defs><pattern id=\"mfl\" width=\"600\" height=\"56\" patternUnits=\"userSpaceOnUse\"><rect width=\"600\" height=\"56\" fill=\"#8a5a32\"/><path d=\"M0 55H600\" stroke=\"#6e4322\" stroke-width=\"3\"/><path d=\"M140 0v56M420 0v56\" stroke=\"#6e4322\" stroke-width=\"2\"/></pattern><pattern id=\"mfl2\" width=\"600\" height=\"112\" patternUnits=\"userSpaceOnUse\"><rect width=\"600\" height=\"112\" fill=\"url(#mfl)\"/><path d=\"M280 56v56M540 56v56\" stroke=\"#6e4322\" stroke-width=\"2\"/></pattern><radialGradient id=\"mglow\"><stop offset=\"0\" stop-color=\"#ffe08a\" stop-opacity=\".6\"/><stop offset=\"1\" stop-color=\"#ffe08a\" stop-opacity=\"0\"/></radialGradient></defs>\n<rect width=\"600\" height=\"880\" fill=\"#3d1a1f\"/><rect x=\"14\" y=\"14\" width=\"572\" height=\"852\" fill=\"url(#mfl2)\"/>\n<rect x=\"18\" y=\"18\" width=\"290\" height=\"62\" rx=\"4\" fill=\"#6e4322\"/><g><rect x=\"26\" y=\"26\" width=\"18\" height=\"46\" fill=\"#3a7bd5\"/><rect x=\"46\" y=\"26\" width=\"14\" height=\"46\" fill=\"#e8b04a\"/><rect x=\"62\" y=\"26\" width=\"20\" height=\"46\" fill=\"#c0392b\"/><rect x=\"84\" y=\"26\" width=\"16\" height=\"46\" fill=\"#2f6d4f\"/><rect x=\"200\" y=\"26\" width=\"18\" height=\"46\" fill=\"#e8b04a\"/><rect x=\"220\" y=\"26\" width=\"22\" height=\"46\" fill=\"#3a7bd5\"/><rect x=\"244\" y=\"26\" width=\"14\" height=\"46\" fill=\"#c0392b\"/><circle cx=\"285\" cy=\"48\" r=\"18\" fill=\"#3a7bd5\"/><path d=\"M276 42q8 4 4 12\" stroke=\"#6c8f5a\" stroke-width=\"5\" fill=\"none\"/></g>\n<rect x=\"330\" y=\"16\" width=\"170\" height=\"10\" rx=\"3\" fill=\"#111\"/><rect x=\"340\" y=\"30\" width=\"150\" height=\"46\" rx=\"4\" fill=\"#7d4e2a\"/><rect x=\"358\" y=\"40\" width=\"50\" height=\"16\" rx=\"2\" fill=\"#bfc4c9\"/><path d=\"M362 48h30\" stroke=\"#5fe0ff\" stroke-width=\"3\"/>\n<rect x=\"512\" y=\"20\" width=\"68\" height=\"68\" rx=\"6\" fill=\"#2a1a12\"/><circle cx=\"546\" cy=\"54\" r=\"22\" fill=\"#111\" stroke=\"#555\" stroke-width=\"4\"/><circle cx=\"546\" cy=\"54\" r=\"8\" fill=\"#444\"/>\n<path d=\"M50 330l35-110 35 110M85 220v115\" stroke=\"#8a5a32\" stroke-width=\"8\" stroke-linecap=\"round\" fill=\"none\"/><rect x=\"58\" y=\"236\" width=\"56\" height=\"10\" fill=\"#f7f1e3\" stroke=\"#8a5a32\" stroke-width=\"3\"/>\n<rect x=\"150\" y=\"205\" width=\"300\" height=\"118\" rx=\"6\" fill=\"#9a6436\" stroke=\"#6e4322\" stroke-width=\"4\"/><rect x=\"250\" y=\"212\" width=\"100\" height=\"12\" rx=\"3\" fill=\"#222\"/><rect x=\"262\" y=\"238\" width=\"76\" height=\"22\" rx=\"3\" fill=\"#444\"/><circle cx=\"410\" cy=\"240\" r=\"12\" fill=\"#f7f1e3\" stroke=\"#c0392b\" stroke-width=\"3\"/><circle cx=\"185\" cy=\"230\" r=\"16\" fill=\"#2f6d4f\"/><circle cx=\"185\" cy=\"230\" r=\"34\" fill=\"url(#mglow)\"/><circle cx=\"300\" cy=\"352\" r=\"32\" fill=\"#333\"/><rect x=\"270\" y=\"372\" width=\"60\" height=\"16\" rx=\"6\" fill=\"#444\"/>\n<rect x=\"488\" y=\"210\" width=\"94\" height=\"104\" rx=\"8\" fill=\"#e3e9ee\" stroke=\"#aab4bd\" stroke-width=\"4\"/><path d=\"M488 240h94\" stroke=\"#aab4bd\" stroke-width=\"3\"/><rect x=\"508\" y=\"252\" width=\"34\" height=\"22\" rx=\"2\" fill=\"#ffd166\"/>\n<circle cx=\"300\" cy=\"455\" r=\"150\" fill=\"#2f5d62\"/><circle cx=\"300\" cy=\"455\" r=\"128\" fill=\"none\" stroke=\"#e8b04a\" stroke-width=\"5\" stroke-dasharray=\"14 10\"/><g transform=\"rotate(-12 300 455)\"><rect x=\"268\" y=\"440\" width=\"64\" height=\"34\" rx=\"3\" fill=\"#c0392b\"/><rect x=\"276\" y=\"446\" width=\"48\" height=\"22\" rx=\"2\" fill=\"#e8b04a\"/></g>\n<rect x=\"24\" y=\"395\" width=\"112\" height=\"118\" rx=\"22\" fill=\"#2f6d4f\"/><rect x=\"24\" y=\"395\" width=\"112\" height=\"26\" rx=\"12\" fill=\"#285c43\"/><rect x=\"24\" y=\"395\" width=\"22\" height=\"118\" rx=\"10\" fill=\"#285c43\"/><rect x=\"114\" y=\"395\" width=\"22\" height=\"118\" rx=\"10\" fill=\"#285c43\"/>\n<circle cx=\"530\" cy=\"440\" r=\"70\" fill=\"url(#mglow)\"/><circle cx=\"530\" cy=\"440\" r=\"26\" fill=\"#e8d3a8\" stroke=\"#b89a6a\" stroke-width=\"4\"/><circle cx=\"530\" cy=\"440\" r=\"6\" fill=\"#333\"/>\n<rect x=\"20\" y=\"565\" width=\"320\" height=\"118\" rx=\"18\" fill=\"#c45f46\"/><rect x=\"20\" y=\"565\" width=\"320\" height=\"28\" rx=\"12\" fill=\"#a64a34\"/><rect x=\"20\" y=\"565\" width=\"26\" height=\"118\" rx=\"12\" fill=\"#a64a34\"/><rect x=\"314\" y=\"565\" width=\"26\" height=\"118\" rx=\"12\" fill=\"#a64a34\"/><path d=\"M180 596v84\" stroke=\"#a64a34\" stroke-width=\"4\"/>\n<rect x=\"352\" y=\"580\" width=\"96\" height=\"78\" rx=\"6\" fill=\"#7d4e2a\"/><circle cx=\"380\" cy=\"604\" r=\"12\" fill=\"#cfe9f5\" stroke=\"#7aa9c0\" stroke-width=\"3\"/><circle cx=\"380\" cy=\"604\" r=\"6\" fill=\"#7fd08a\"/><circle cx=\"420\" cy=\"626\" r=\"10\" fill=\"#cfe9f5\" stroke=\"#7aa9c0\" stroke-width=\"3\"/><circle cx=\"420\" cy=\"626\" r=\"5\" fill=\"#ff8a7a\"/>\n<rect x=\"468\" y=\"560\" width=\"116\" height=\"80\" rx=\"6\" fill=\"#7cc8ec\" stroke=\"#d5eef8\" stroke-width=\"4\"/><g fill=\"#ff8a3d\"><ellipse cx=\"510\" cy=\"590\" rx=\"12\" ry=\"6\"/><path d=\"M498 590l-8-6v12z\"/><ellipse cx=\"548\" cy=\"616\" rx=\"9\" ry=\"5\"/><path d=\"M557 616l7-5v10z\"/></g><path d=\"M480 630q6-20 0-36M570 632q-8-22 2-40\" stroke=\"#2f8a4f\" stroke-width=\"5\" fill=\"none\"/>\n<circle cx=\"440\" cy=\"745\" r=\"34\" fill=\"#c45f46\"/><g fill=\"#3d8a65\"><ellipse cx=\"440\" cy=\"712\" rx=\"12\" ry=\"26\"/><ellipse cx=\"410\" cy=\"738\" rx=\"26\" ry=\"11\"/><ellipse cx=\"470\" cy=\"738\" rx=\"26\" ry=\"11\"/><ellipse cx=\"424\" cy=\"770\" rx=\"22\" ry=\"10\" transform=\"rotate(-30 424 770)\"/><ellipse cx=\"458\" cy=\"770\" rx=\"22\" ry=\"10\" transform=\"rotate(30 458 770)\"/></g>\n<rect x=\"20\" y=\"770\" width=\"330\" height=\"90\" rx=\"6\" fill=\"#9aa5ad\" stroke=\"#6f7a82\" stroke-width=\"4\"/><rect x=\"28\" y=\"778\" width=\"314\" height=\"74\" rx=\"4\" fill=\"#b8c2c9\"/><circle cx=\"60\" cy=\"812\" r=\"16\" fill=\"#cfe9f5\" stroke=\"#7aa9c0\" stroke-width=\"3\"/><circle cx=\"60\" cy=\"812\" r=\"8\" fill=\"#a77bd6\"/><circle cx=\"110\" cy=\"802\" r=\"10\" fill=\"#cfe9f5\" stroke=\"#7aa9c0\" stroke-width=\"3\"/><rect x=\"140\" y=\"796\" width=\"70\" height=\"12\" rx=\"6\" fill=\"#cfe9f5\" stroke=\"#7aa9c0\" stroke-width=\"2\"/><circle cx=\"250\" cy=\"815\" r=\"18\" fill=\"#444\"/><circle cx=\"250\" cy=\"815\" r=\"7\" fill=\"#ff8a3d\"/><circle cx=\"310\" cy=\"805\" r=\"12\" fill=\"#cfe9f5\" stroke=\"#7aa9c0\" stroke-width=\"3\"/><circle cx=\"310\" cy=\"805\" r=\"6\" fill=\"#7fd08a\"/>\n<g transform=\"translate(530 790)\"><circle r=\"58\" fill=\"#e8b830\" stroke=\"#b8860b\" stroke-width=\"5\"/><circle r=\"44\" fill=\"#f2c94c\"/><circle r=\"30\" fill=\"#6b4c0c\"/><circle r=\"12\" fill=\"#3a2a06\"/><path d=\"M-58 0q-16 30 10 52\" stroke=\"#c9961c\" stroke-width=\"12\" fill=\"none\"/><g fill=\"#d9a520\" stroke=\"#8a6410\" stroke-width=\"2\"><circle cx=\"-46\" cy=\"44\" r=\"7\"/><circle cx=\"-30\" cy=\"52\" r=\"7\"/><circle cx=\"-14\" cy=\"56\" r=\"7\"/></g></g>\n</svg>";
+const MPOS=[[14.17, 11.36], [39.17, 11.36], [68.33, 11.36], [90.83, 12.5], [14.17, 30.68], [37.5, 30.45], [62.5, 30.45], [89.17, 29.77], [13.33, 50.57], [40.0, 51.14], [63.33, 50.0], [88.33, 50.0], [15.0, 69.89], [40.0, 70.45], [66.67, 69.89], [88.0, 68.18], [15.0, 90.34], [40.83, 90.34], [66.67, 87.5], [88.33, 89.77]];
+const STARS=[[5,4,"Mr. Paul Master!"],[10,3,"Sharp Eye!"],[15,2,"Good Hunt!"],[20,1,"You Found Me!"]];
+
+const $=id=>document.getElementById(id);
+const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
+
+/* Cartoon Mr. Paul: the approved Science Lab drawing (lab coat). "lost" = worried while hiding, "found" = big smile */
+const PAUL_BASE="<defs>\n    <linearGradient id=\"skin@@N@@\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\n      <stop offset=\"0\" stop-color=\"#f6d2bb\"/>\n      <stop offset=\"1\" stop-color=\"#eebc9f\"/>\n    </linearGradient>\n    <linearGradient id=\"coat@@N@@\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\n      <stop offset=\"0\" stop-color=\"#ffffff\"/>\n      <stop offset=\"1\" stop-color=\"#e6ecf2\"/>\n    </linearGradient>\n    <linearGradient id=\"lens@@N@@\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\n      <stop offset=\"0\" stop-color=\"#d8dde0\" stop-opacity=\".45\"/>\n      <stop offset=\"1\" stop-color=\"#aeb6bc\" stop-opacity=\".3\"/>\n    </linearGradient>\n    <linearGradient id=\"glens@@N@@\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\n      <stop offset=\"0\" stop-color=\"#e6f6ff\"/>\n      <stop offset=\".6\" stop-color=\"#a9d8f2\"/>\n      <stop offset=\"1\" stop-color=\"#7fbfe3\"/>\n    </linearGradient>\n  </defs>\n  <path d=\"M40 380 C44 318 78 290 122 282 L160 300 L198 282 C242 290 276 318 280 380 Z\" fill=\"url(#coat@@N@@)\" stroke=\"#b9c4cf\" stroke-width=\"3\"/>\n  <path d=\"M122 282 L160 300 L198 282 L188 380 L132 380 Z\" fill=\"#2d3442\"/>\n  <path d=\"M138 286 L160 300 L150 316 Z\" fill=\"#3b4354\"/>\n  <path d=\"M182 286 L160 300 L170 316 Z\" fill=\"#3b4354\"/>\n  <path d=\"M122 282 L148 330 L136 380 L112 380 L104 300 Z\" fill=\"#f4f7fa\" stroke=\"#b9c4cf\" stroke-width=\"3\" stroke-linejoin=\"round\"/>\n  <path d=\"M198 282 L172 330 L184 380 L208 380 L216 300 Z\" fill=\"#f4f7fa\" stroke=\"#b9c4cf\" stroke-width=\"3\" stroke-linejoin=\"round\"/>\n  <rect x=\"216\" y=\"326\" width=\"34\" height=\"8\" rx=\"2\" fill=\"#2f6fd0\"/>\n  <rect x=\"226\" y=\"314\" width=\"5\" height=\"22\" rx=\"2\" fill=\"#e0492f\"/>\n  <rect x=\"235\" y=\"317\" width=\"5\" height=\"19\" rx=\"2\" fill=\"#1f2a44\"/>\n  <path d=\"M212 332 H254 V364 Q233 370 212 364 Z\" fill=\"#f4f7fa\" stroke=\"#b9c4cf\" stroke-width=\"3\"/>\n  <rect x=\"68\" y=\"330\" width=\"56\" height=\"22\" rx=\"4\" fill=\"#1f2a44\"/>\n  <text x=\"96\" y=\"345.5\" text-anchor=\"middle\" font-family=\"Arial, sans-serif\" font-size=\"11\" font-weight=\"700\" fill=\"#ffd166\">Mr. Paul</text>\n  <path d=\"M134 240 L136 290 Q160 304 184 290 L186 240 Z\" fill=\"#e8b294\"/>\n  <g fill=\"#dedad2\">\n    <ellipse cx=\"82\" cy=\"130\" rx=\"14\" ry=\"22\"/><ellipse cx=\"78\" cy=\"152\" rx=\"18\" ry=\"30\"/><ellipse cx=\"76\" cy=\"182\" rx=\"14\" ry=\"24\"/><ellipse cx=\"88\" cy=\"206\" rx=\"12\" ry=\"16\"/>\n    <ellipse cx=\"238\" cy=\"130\" rx=\"14\" ry=\"22\"/><ellipse cx=\"242\" cy=\"152\" rx=\"18\" ry=\"30\"/><ellipse cx=\"244\" cy=\"182\" rx=\"14\" ry=\"24\"/><ellipse cx=\"232\" cy=\"206\" rx=\"12\" ry=\"16\"/>\n  </g>\n  <g stroke=\"#c2bdb3\" stroke-width=\"1.8\" fill=\"none\" stroke-linecap=\"round\">\n    <path d=\"M70 132 C64 150 64 170 70 190\"/><path d=\"M78 140 C74 160 74 184 82 206\"/><path d=\"M66 124 C62 118 60 112 61 106\"/>\n    <path d=\"M250 132 C256 150 256 170 250 190\"/><path d=\"M242 140 C246 160 246 184 238 206\"/><path d=\"M254 124 C258 118 260 112 259 106\"/>\n  </g>\n  <ellipse cx=\"82\" cy=\"168\" rx=\"13\" ry=\"20\" fill=\"#eab597\"/>\n  <ellipse cx=\"238\" cy=\"168\" rx=\"13\" ry=\"20\" fill=\"#eab597\"/>\n  <path d=\"M84 158 Q78 168 85 178\" stroke=\"#cf957a\" stroke-width=\"2.5\" fill=\"none\" stroke-linecap=\"round\"/>\n  <path d=\"M236 158 Q242 168 235 178\" stroke=\"#cf957a\" stroke-width=\"2.5\" fill=\"none\" stroke-linecap=\"round\"/>\n  <path d=\"M160 42 C216 42 240 86 240 142 C240 210 214 254 160 254 C106 254 80 210 80 142 C80 86 104 42 160 42 Z\" fill=\"url(#skin@@N@@)\"/>\n  <path d=\"M90 118 C88 74 116 46 160 44 C204 46 232 74 230 118 C222 96 206 82 186 80 C176 70 146 70 134 80 C114 82 98 96 90 118 Z\" fill=\"#d6d1c8\"/>\n  <g stroke=\"#b3ada2\" stroke-width=\"2\" fill=\"none\" stroke-linecap=\"round\">\n    <path d=\"M110 84 C122 62 140 52 160 50\"/><path d=\"M122 78 C134 62 150 56 166 56\"/>\n    <path d=\"M210 84 C198 62 180 52 160 50\"/><path d=\"M198 78 C186 62 170 56 154 58\"/>\n    <path d=\"M96 106 C100 90 108 80 120 72\"/><path d=\"M224 106 C220 90 212 80 200 72\"/>\n    <path d=\"M146 72 C150 64 158 60 166 62\"/><path d=\"M160 70 C164 62 172 58 180 60\"/>\n  </g>\n  <ellipse cx=\"160\" cy=\"58\" rx=\"22\" ry=\"7\" fill=\"#fff\" opacity=\".22\"/>\n  <ellipse cx=\"160\" cy=\"116\" rx=\"70\" ry=\"8\" fill=\"#9a5f45\" opacity=\".18\"/>\n  <path d=\"M88 100 Q160 82 232 100\" stroke=\"#14438a\" stroke-width=\"12\" fill=\"none\" stroke-linecap=\"round\"/>\n  <path d=\"M90 97 Q160 79 230 97\" stroke=\"#3f80e0\" stroke-width=\"4\" fill=\"none\" stroke-linecap=\"round\" opacity=\".8\"/>\n  <path d=\"M100 82 C100 70 112 64 128 64 L192 64 C208 64 220 70 220 82 L220 100 C220 110 212 116 200 116 L178 116 C170 116 166 108 160 108 C154 108 150 116 142 116 L120 116 C108 116 100 110 100 100 Z\" fill=\"#1f5fbf\" stroke=\"#123f80\" stroke-width=\"3\"/>\n  <path d=\"M102 80 C104 70 114 66 128 66 L192 66 C206 66 216 70 218 80\" stroke=\"#6ea6f2\" stroke-width=\"3\" fill=\"none\" stroke-linecap=\"round\"/>\n  <path d=\"M110 84 C110 76 118 72 130 72 L190 72 C202 72 210 76 210 84 L210 98 C210 104 205 108 198 108 L180 108 C172 108 168 101 160 101 C152 101 148 108 140 108 L122 108 C115 108 110 104 110 98 Z\" fill=\"url(#glens@@N@@)\" stroke=\"#0f356b\" stroke-width=\"2\"/>\n  <path d=\"M120 100 L138 76\" stroke=\"#fff\" stroke-width=\"5\" stroke-linecap=\"round\" opacity=\".75\"/>\n  <path d=\"M132 102 L146 82\" stroke=\"#fff\" stroke-width=\"2.5\" stroke-linecap=\"round\" opacity=\".6\"/>\n  <path d=\"M182 100 L196 80\" stroke=\"#fff\" stroke-width=\"3\" stroke-linecap=\"round\" opacity=\".55\"/>\n  <g fill=\"#123f80\"><circle cx=\"118\" cy=\"69\" r=\"2\"/><circle cx=\"126\" cy=\"67\" r=\"2\"/><circle cx=\"194\" cy=\"67\" r=\"2\"/><circle cx=\"202\" cy=\"69\" r=\"2\"/></g>\n  @@BROWS@@\n  <ellipse cx=\"128\" cy=\"158\" rx=\"10\" ry=\"7.5\" fill=\"#fff\"/>\n  <ellipse cx=\"192\" cy=\"158\" rx=\"10\" ry=\"7.5\" fill=\"#fff\"/>\n  <circle cx=\"129\" cy=\"158\" r=\"5.5\" fill=\"#7d9277\"/>\n  <circle cx=\"193\" cy=\"158\" r=\"5.5\" fill=\"#7d9277\"/>\n  <circle cx=\"129\" cy=\"158\" r=\"2.6\" fill=\"#22262b\"/>\n  <circle cx=\"193\" cy=\"158\" r=\"2.6\" fill=\"#22262b\"/>\n  <circle cx=\"131\" cy=\"156\" r=\"1.4\" fill=\"#fff\"/>\n  <circle cx=\"195\" cy=\"156\" r=\"1.4\" fill=\"#fff\"/>\n  @@CRINKLES@@\n  <rect x=\"100\" y=\"138\" width=\"56\" height=\"40\" rx=\"8\" fill=\"url(#lens@@N@@)\" stroke=\"#555b63\" stroke-width=\"6\"/>\n  <rect x=\"164\" y=\"138\" width=\"56\" height=\"40\" rx=\"8\" fill=\"url(#lens@@N@@)\" stroke=\"#555b63\" stroke-width=\"6\"/>\n  <path d=\"M156 152 Q160 148 164 152\" stroke=\"#555b63\" stroke-width=\"5\" fill=\"none\"/>\n  <path d=\"M100 148 L84 146\" stroke=\"#555b63\" stroke-width=\"5\" stroke-linecap=\"round\"/>\n  <path d=\"M220 148 L236 146\" stroke=\"#555b63\" stroke-width=\"5\" stroke-linecap=\"round\"/>\n  <circle cx=\"104\" cy=\"142\" r=\"2\" fill=\"#9aa1a9\"/>\n  <circle cx=\"216\" cy=\"142\" r=\"2\" fill=\"#9aa1a9\"/>\n  <path d=\"M160 168 C156 186 150 196 152 202 C156 208 166 208 170 202\" stroke=\"#cf957a\" stroke-width=\"3.5\" fill=\"none\" stroke-linecap=\"round\"/>\n  <ellipse cx=\"114\" cy=\"200\" rx=\"15\" ry=\"9\" fill=\"#f29a8a\" opacity=\".45\"/>\n  <ellipse cx=\"206\" cy=\"200\" rx=\"15\" ry=\"9\" fill=\"#f29a8a\" opacity=\".45\"/>\n  <path d=\"M122 212 C128 244 192 244 198 212 C198 234 184 252 160 252 C136 252 122 234 122 212 Z\" fill=\"#c9b6a6\" opacity=\".22\"/>\n  @@MOUTH@@";
+let paulN=0;
+const paul=(mood,face)=>{const f=mood==="found";const n=++paulN;
+ const brows=f?'<path d="M108 128 Q126 116 146 124" stroke="#8c847a" stroke-width="5" fill="none" stroke-linecap="round"/><path d="M174 124 Q194 116 212 128" stroke="#8c847a" stroke-width="5" fill="none" stroke-linecap="round"/>'
+  :'<path d="M108 138 Q128 134 148 124" stroke="#8c847a" stroke-width="5" fill="none" stroke-linecap="round"/><path d="M172 124 Q192 134 212 138" stroke="#8c847a" stroke-width="5" fill="none" stroke-linecap="round"/>';
+ const crinkles=f?'<path d="M112 164 Q118 170 126 168" stroke="#d29c80" stroke-width="2" fill="none" stroke-linecap="round"/><path d="M208 164 Q202 170 194 168" stroke="#d29c80" stroke-width="2" fill="none" stroke-linecap="round"/>':'';
+ const mouth=f?'<path d="M128 212 Q160 256 192 212 Q160 222 128 212 Z" fill="#8a3a35" stroke="#b5635a" stroke-width="3" stroke-linejoin="round"/><path d="M134 215 Q160 224 186 215 L183 222 Q160 229 137 222 Z" fill="#fff"/><ellipse cx="160" cy="236" rx="12" ry="5" fill="#d9706a"/>'
+  :'<path d="M140 230 Q160 216 180 230" stroke="#b5635a" stroke-width="4.5" fill="none" stroke-linecap="round"/><path d="M232 112 Q242 128 236 136 Q226 136 226 126 Q226 120 232 112 Z" fill="#8fd0f5" stroke="#5aa9d6" stroke-width="2"/>';
+ const body=PAUL_BASE.replace("@@BROWS@@",brows).replace("@@CRINKLES@@",crinkles).replace("@@MOUTH@@",mouth).split("@@N@@").join("p"+n);
+ return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${face?"62 30 196 236":"0 0 320 380"}" role="img" aria-label="Cartoon Mr. Paul ${f?"smiling":"looking lost"}">${body}</svg>`};
+
+$("banner").innerHTML=Object.values(SUBJ).map(s=>`<div>${s.icon}</div>`).join("");
+$("bFace").innerHTML=paul("lost",1);
+
+let level="x",G=null,bubbleTimer=null;
+
+/* ----- start screen ----- */
+$("lv").addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;level=b.dataset.l;[...$("lv").children].forEach(x=>x.classList.toggle("on",x===b))});
+const oth=$("oth");
+function readOther(){
+  const t=oth.value.toLowerCase();let lv=null;const fav=[];
+  if(/\beasy\b/.test(t))lv="e";if(/\bmedium\b/.test(t))lv="m";if(/\b(hard|harder|tough|difficult)\b/.test(t))lv="h";
+  for(const k in ALIAS)if(ALIAS[k].some(a=>t.includes(a)))fav.push(k);
+  return{lv,fav};
+}
+
+const N=20;
+function drawRoom(fav){
+  const by={};OBJ.forEach(o=>(by[o.s]=by[o.s]||[]).push(o));
+  for(const k in by)by[k]=shuffle(by[k]);
+  let pick=[];
+  fav.forEach(k=>{while(by[k].length&&pick.length<N)pick.push(by[k].pop())});
+  const rest=Object.keys(SUBJ).filter(k=>!fav.includes(k));
+  let i=0,guard=0;
+  while(pick.length<N&&guard<200){const k=rest[i%rest.length];if(by[k]&&by[k].length)pick.push(by[k].pop());i++;guard++}
+  return shuffle(pick).map(o=>Object.assign({},o));
+}
+
+function startGame(){
+  const o=readOther();
+  const lv=o.lv||level;
+  G={lv,items:drawRoom(o.fav),paul:Math.floor(Math.random()*N),peeks:0,opened:new Set(),locked:new Map(),second:false,learned:[],hint:0,over:false,ai:[],aiLv:[],aiUsed:new Set()};
+  fetchFresh(G,oth.value);
+  $("startScr").classList.add("hide");$("gameScr").classList.remove("hide");
+  $("sLevel").textContent=LVL[lv]+(o.fav.length?" · "+o.fav.map(k=>SUBJ[k].label).join(", "):"");
+  $("bFace").innerHTML=paul("lost",1);renderRoom();updStatus();
+  say(`Help! I'm lost somewhere in my own study, behind one of these 20 things. Tap anything to start looking.<span class="ps">P.S. ${G.items[G.paul].h[0]}</span>`);G.hint=1;
+}
+
+function renderRoom(){
+  let h=`<div class="scene" aria-hidden="true">${SCENE}</div><div class="mscene" aria-hidden="true">${MSCENE}</div>`;
+  G.items.forEach((it,i)=>{
+    h+=`<div class="spot" style="--x:${POS[i][0]};--y:${POS[i][1]};--mx:${MPOS[i][0]};--my:${MPOS[i][1]}"><div class="behind" id="bh${i}"></div><button class="obj" id="ob${i}" data-i="${i}" aria-label="${it.n}"><span class="em">${it.e}</span><span class="nm">${it.n}</span></button></div>`;
+  });
+  $("room").innerHTML=h;
+}
+
+function updStatus(){
+  $("sPeeks").textContent="Peeks: "+G.peeks;
+  const nx=STARS.find(s=>G.peeks<s[0])||STARS[3];
+  $("sStars").textContent="On pace for "+"⭐".repeat(nx[1]);
+}
+
+function say(html){
+  $("bTxt").innerHTML=html;$("bubble").classList.remove("off");
+}
+$("bX").onclick=()=>$("bubble").classList.add("off");
+
+/* ----- tapping an object ----- */
+$("room").addEventListener("click",e=>{
+  const b=e.target.closest(".obj");if(!b||G.over)return;
+  const i=+b.dataset.i;
+  if(G.opened.has(i))return;
+  if(G.locked.has(i)&&!G.second){const c=G.locked.get(i);say(`That one's locked. Get <b>${c}</b> more right answer${c===1?"":"s"} somewhere else to unlock it.`);return}
+  ask(i);
+});
+
+/* Fresh AI questions for this room: asked once when the hunt starts. Until they arrive (or if they can't),
+   the built-in questions are used, so the game never waits. */
+function fetchFresh(game,wish){
+  game.items.forEach((it,i)=>{game.aiLv[i]=game.lv==="x"?["e","m","h"][Math.floor(Math.random()*3)]:game.lv});
+  const items=game.items.map((it,i)=>({n:it.n,s:it.s,lv:game.aiLv[i]}));
+  try{
+    fetch("/api/hunt",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({part:"questions",items,wish:String(wish||"").slice(0,120)})})
+      .then(r=>r.ok?r.json():null)
+      .then(j=>{if(j&&Array.isArray(j.questions))j.questions.forEach((q,i)=>{if(q&&q.q&&Array.isArray(q.options)&&q.options.length===4)game.ai[i]=q})})
+      .catch(()=>{});
+  }catch(e){}
+}
+
+function ask(i){
+  const it=G.items[i];
+  let lv=G.lv==="x"?["e","m","h"][Math.floor(Math.random()*3)]:G.lv;
+  const isSecond=G.second&&G.locked.has(i);
+  if(isSecond||it.retry){const others=["e","m","h"].filter(l=>l!==(it.lastLv||lv));lv=others[Math.floor(Math.random()*others.length)]}
+  let q,ans,fact;
+  if(!isSecond&&!it.retry&&G.ai[i]&&!G.aiUsed.has(i)){lv=G.aiLv[i];G.aiUsed.add(i);q=G.ai[i].q;ans=G.ai[i].options;fact=G.ai[i].fact}
+  else [q,ans,fact]=it.q[lv];
+  it.lastLv=lv;
+  const opts=shuffle(ans);
+  $("qBox").innerHTML=`<div class="tags"><span>${SUBJ[it.s].label}</span><span>${LVL[lv]}</span>${isSecond?"<span>Second chance</span>":""}</div>
+   <div class="mhead"><span class="em">${it.e}</span><h2>${it.n}</h2></div>
+   <p class="q">${q}</p><div class="opts">${opts.map(o=>`<button>${o}</button>`).join("")}</div>
+   <button class="cancel" id="bCancel">Skip for now</button>`;
+  $("qModal").classList.remove("hide");
+  $("bCancel").onclick=()=>$("qModal").classList.add("hide");
+  [...$("qBox").querySelectorAll(".opts button")].forEach(btn=>btn.onclick=()=>{
+    $("qModal").classList.add("hide");
+    answer(i,btn.textContent===ans[0],ans[0],fact,isSecond);
+  });
+}
+
+function answer(i,right,correct,fact,isSecond){
+  const it=G.items[i];
+  if(right||isSecond){
+    G.opened.add(i);G.locked.delete(i);G.peeks++;G.learned.push(it.n);
+    const freed=right&&!isSecond?tickLocks():[];
+    const freedTxt=freed.length?`<span class="ps">🔓 Unlocked: <b>${freed.join(", ")}</b>. Give it another try!</span>`:"";
+    $("ob"+i).classList.add("gone");
+    const lead=right?`<b>Nice job!</b> ${fact}`:`<b>Not quite.</b> The answer is <b>${correct}</b>. ${fact} Let's peek anyway.`;
+    if(i===G.paul){
+      $("bh"+i).innerHTML=`<span class="found">${paul("found")}</span>`;$("bFace").innerHTML=paul("found",1);
+      updStatus();say(`${lead}<span class="ps">You found me! Thank you!</span>`);
+      setTimeout(()=>finish(true),1100);return;
+    }
+    $("bh"+i).textContent="Not here!";
+    updStatus();
+    const hint=G.items[G.paul].h[G.hint%2];G.hint++;
+    say(`${lead}${freedTxt}<span class="ps">P.S. ${hint}</span>`);
+  }else{
+    G.locked.set(i,2);it.retry=false;G.learned.push(it.n);setLock(i);
+    say(`<b>Not quite.</b> The answer is <b>${correct}</b>. ${fact} This spot is locked until you get 2 more right answers somewhere else.`);
+  }
+  checkSecond();
+}
+
+function setLock(i){const b=$("ob"+i);if(G.locked.has(i)){b.classList.add("lock");b.dataset.c="🔒 "+G.locked.get(i)}else{b.classList.remove("lock");delete b.dataset.c}}
+function tickLocks(){const freed=[];for(const [j,c] of [...G.locked]){if(c<=1){G.locked.delete(j);G.items[j].retry=true;freed.push(G.items[j].n)}else G.locked.set(j,c-1);setLock(j)}return freed}
+
+function checkSecond(){
+  if(G.second)return;
+  const left=[...Array(N).keys()].filter(i=>!G.opened.has(i));
+  if(left.length&&left.every(i=>G.locked.has(i))){
+    G.second=true;
+    setTimeout(()=>say(`<b>Second chance!</b> Every spot left is locked, so I've opened them up for one more try. Answer right or wrong, you'll get to peek.<span class="ps">P.S. ${G.items[G.paul].h[G.hint++%2]}</span>`),1600);
+  }
+}
+
+function finish(won){
+  G.over=true;
+  const seen=[...new Set(G.learned)];
+  const list=seen.length?`<p><b>What you learned about today:</b> ${seen.join(", ")}.</p>`:"";
+  if(won){
+    const s=STARS.find(x=>G.peeks<=x[0]);
+    $("endBox").innerHTML=`<div class="pz">${paul("found").replace("<svg","<svg width='120' height='120'")}</div><h2>You found me!</h2>
+     <div class="stars">${"⭐".repeat(s[1])}${"☆".repeat(4-s[1])}</div><div class="lbl">${s[2]}</div>
+     <p>I was lost behind the <b>${G.items[G.paul].n}</b>. You found me in <b>${G.peeks}</b> peek${G.peeks===1?"":"s"}.</p>${list}
+     <div class="btns"><button id="eAgain">Play again (new room)</button><button id="eStart">Back to Start</button></div>`;
+  }else{
+    $("ob"+G.paul).classList.add("gone");$("bh"+G.paul).innerHTML=paul("lost");
+    $("endBox").innerHTML=`<h2>Game stopped</h2><p>I was still lost behind the <b>${G.items[G.paul].n}</b>. No stars this time.</p>${list||"<p>Nothing explored yet. Next time!</p>"}
+     <div class="btns"><button id="eAgain">Play again (new room)</button><button id="eStart">Back to Start</button></div>`;
+  }
+  $("endModal").classList.remove("hide");
+  $("eAgain").onclick=()=>{$("endModal").classList.add("hide");restart()};
+  $("eStart").onclick=()=>{$("endModal").classList.add("hide");toStart()};
+}
+
+/* ----- controls ----- */
+function restart(){if(!G){startGame();return}const o=readOther();G=null;level=level;startGame()}
+function toStart(){G=null;["qModal","endModal","pauseModal","closeModal","helpModal"].forEach(m=>$(m).classList.add("hide"));$("bubble").classList.add("off");$("gameScr").classList.add("hide");$("startScr").classList.remove("hide")}
+$("bGo").onclick=startGame;
+$("bHelp").onclick=()=>$("helpModal").classList.remove("hide");
+$("bHelpX").onclick=()=>$("helpModal").classList.add("hide");
+/* Tell the website page how tall the tool is, so the frame fits with no inner scroll bar */
+(function(){const send=()=>{try{parent.postMessage({wmpToolHeight:Math.ceil(document.documentElement.scrollHeight)},"*")}catch(e){}};
+ try{new ResizeObserver(send).observe(document.body)}catch(e){setInterval(send,1000)}window.addEventListener("load",send);send()})();
+$("bPause").onclick=()=>{if(G&&!G.over)$("pauseModal").classList.remove("hide")};
+$("bResume").onclick=()=>$("pauseModal").classList.add("hide");
+$("bStop").onclick=()=>{if(G&&!G.over){$("qModal").classList.add("hide");finish(false)}};
+$("bRestart").onclick=()=>{["qModal","endModal","pauseModal"].forEach(m=>$(m).classList.add("hide"));$("bubble").classList.add("off");restart()};
+$("bStart").onclick=toStart;
+$("bClose").onclick=()=>{toStart();$("closeModal").classList.remove("hide")};
+$("bReopen").onclick=()=>$("closeModal").classList.add("hide");
+}
+</script>
+</body>
+</html>
