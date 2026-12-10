@@ -467,7 +467,7 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-of
       <li><span>👆</span><div><b>Tap any object</b> in Mr. Paul's study to get its question.</div></li>
       <li><span>✅</span><div><b>Answer right</b> and the object slides away so you can peek behind it.</div></li>
       <li><span>🔒</span><div><b>Answer wrong</b> and it locks. Get 2 right answers anywhere else to unlock it. Not sure? Tap <b>Skip for now</b>.</div></li>
-      <li><span>🕵️</span><div><b>Read the P.S.</b> After every peek, Mr. Paul drops a sneaky hint about where he's hiding.</div></li>
+      <li><span>💡</span><div><b>Stuck on a question?</b> Tap <b>Hint</b> to knock out two wrong answers. You get 3 hints per game, so use them wisely.</div></li>
       <li><span>⭐</span><div><b>Find him fast.</b> <span class="nw">1–5 peeks = ⭐⭐⭐⭐</span> · <span class="nw">6–10 = ⭐⭐⭐</span> · <span class="nw">11–15 = ⭐⭐</span> · <span class="nw">16–20 = ⭐</span></div></li>
     </ol>
   </div>
@@ -511,7 +511,7 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-of
 }
 </style>
 <section class="game hide" id="gameScr">
-  <div class="status"><span id="sLevel">Mix It Up</span><span id="sPeeks">Peeks: 0</span><span id="sStars">On pace for ⭐⭐⭐⭐</span></div>
+  <div class="status"><span id="sLevel">Mix It Up</span><span id="sPeeks">Peeks: 0</span><span id="sStars">On pace for ⭐⭐⭐⭐</span><span id="sHints">💡 Hints: 3</span></div>
   <div class="bubble off" id="bubble" role="status" aria-live="polite">
     <div class="face" id="bFace"></div>
     <div class="txt" id="bTxt"></div>
@@ -533,6 +533,11 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-of
 .opts button{background:#f1e2d3;color:var(--cardink);text-align:left;padding:10px 14px;font-size:16px;border:3px solid transparent}
 .opts button:hover{border-color:#d9bfa8}
 .cancel{margin-top:12px;background:transparent;color:#6b4a42;text-decoration:underline;font-size:14px}
+.qfoot{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:12px}
+.qfoot .cancel{margin-top:0}
+.hintb{background:#ffe9a8;color:var(--cardink);font-weight:800;padding:0 14px;border:2px solid #e8b04a}
+.hintb:disabled{opacity:.55;cursor:default}
+.opts button.out{opacity:.3;text-decoration:line-through;pointer-events:none}
 .end h2{font-size:38px;color:var(--wall)}
 .stars{font-size:40px;margin:8px 0}
 .end .lbl{font-family:"Baloo 2";font-size:24px;font-weight:800}
@@ -552,7 +557,7 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-of
       <li><span>👆</span><div><b>Tap any object</b> in Mr. Paul's study to get its question.</div></li>
       <li><span>✅</span><div><b>Answer right</b> and the object slides away so you can peek behind it.</div></li>
       <li><span>🔒</span><div><b>Answer wrong</b> and it locks. Get 2 right answers anywhere else to unlock it. Not sure? Tap <b>Skip for now</b>.</div></li>
-      <li><span>🕵️</span><div><b>Read the P.S.</b> After every peek, Mr. Paul drops a sneaky hint about where he's hiding.</div></li>
+      <li><span>💡</span><div><b>Stuck on a question?</b> Tap <b>Hint</b> to knock out two wrong answers. You get 3 hints per game, so use them wisely.</div></li>
       <li><span>⭐</span><div><b>Find him fast.</b> <span class="nw">1–5 peeks = ⭐⭐⭐⭐</span> · <span class="nw">6–10 = ⭐⭐⭐</span> · <span class="nw">11–15 = ⭐⭐</span> · <span class="nw">16–20 = ⭐</span></div></li>
     </ol><p style="margin:12px 0 0;font-size:14px">Every visit is a brand-new room, with new things to learn and a new hiding spot.</p><button class="go" id="bHelpX" style="margin-top:14px">Got it, let's hunt!</button></div></div>
 <div class="modal hide" id="pauseModal"><div class="mbox pz"><h2>Paused</h2><p>Mr. Paul is waiting quietly behind something…</p><button id="bResume">▶ Resume</button></div></div>
@@ -822,12 +827,12 @@ function drawRoom(fav){
 function startGame(){
   const o=readOther();
   const lv=o.lv||level;
-  G={lv,items:drawRoom(o.fav),paul:Math.floor(Math.random()*N),peeks:0,opened:new Set(),locked:new Map(),second:false,learned:[],hint:0,over:false,ai:[],aiLv:[],aiUsed:new Set()};
+  G={lv,items:drawRoom(o.fav),paul:Math.floor(Math.random()*N),peeks:0,opened:new Set(),locked:new Map(),second:false,learned:[],hintsLeft:3,over:false,ai:[],aiLv:[],aiUsed:new Set()};
   fetchFresh(G,oth.value);
   $("startScr").classList.add("hide");$("gameScr").classList.remove("hide");
   $("sLevel").textContent=LVL[lv]+(o.fav.length?" · "+o.fav.map(k=>SUBJ[k].label).join(", "):"");
   $("bFace").innerHTML=paul("lost",1);renderRoom();updStatus();
-  say(`Help! I'm lost somewhere in my own study, behind one of these 20 things. Tap anything to start looking.<span class="ps">P.S. ${G.items[G.paul].h[0]}</span>`);G.hint=1;
+  say(`Help! I'm lost somewhere in my own study, behind one of these 20 things. Tap anything to start looking.`);
 }
 
 function renderRoom(){
@@ -842,6 +847,7 @@ function updStatus(){
   $("sPeeks").textContent="Peeks: "+G.peeks;
   const nx=STARS.find(s=>G.peeks<s[0])||STARS[3];
   $("sStars").textContent="On pace for "+"⭐".repeat(nx[1]);
+  $("sHints").textContent="💡 Hints: "+G.hintsLeft;
 }
 
 function say(html){
@@ -884,9 +890,17 @@ function ask(i){
   $("qBox").innerHTML=`<div class="tags"><span>${SUBJ[it.s].label}</span><span>${LVL[lv]}</span>${isSecond?"<span>Second chance</span>":""}</div>
    <div class="mhead"><span class="em">${it.e}</span><h2>${it.n}</h2></div>
    <p class="q">${q}</p><div class="opts">${opts.map(o=>`<button>${o}</button>`).join("")}</div>
-   <button class="cancel" id="bCancel">Skip for now</button>`;
+   <div class="qfoot"><button class="hintb" id="bHint"${G.hintsLeft?"":" disabled"}>💡 Hint <small>(${G.hintsLeft} left)</small></button><button class="cancel" id="bCancel">Skip for now</button></div>`;
   $("qModal").classList.remove("hide");
   $("bCancel").onclick=()=>$("qModal").classList.add("hide");
+  /* Hint: knocks out two wrong answers. 3 per game. */
+  $("bHint").onclick=()=>{
+    if(!G.hintsLeft)return;
+    G.hintsLeft--;updStatus();
+    const wrong=shuffle([...$("qBox").querySelectorAll(".opts button")].filter(b=>b.textContent!==ans[0])).slice(0,2);
+    wrong.forEach(b=>{b.disabled=true;b.classList.add("out")});
+    $("bHint").disabled=true;$("bHint").innerHTML=`💡 Two wrong answers removed <small>(${G.hintsLeft} left)</small>`;
+  };
   [...$("qBox").querySelectorAll(".opts button")].forEach(btn=>btn.onclick=()=>{
     $("qModal").classList.add("hide");
     answer(i,btn.textContent===ans[0],ans[0],fact,isSecond);
@@ -908,8 +922,7 @@ function answer(i,right,correct,fact,isSecond){
     }
     $("bh"+i).textContent="Not here!";
     updStatus();
-    const hint=G.items[G.paul].h[G.hint%2];G.hint++;
-    say(`${lead}${freedTxt}<span class="ps">P.S. ${hint}</span>`);
+    say(`${lead}${freedTxt}`);
   }else{
     G.locked.set(i,2);it.retry=false;G.learned.push(it.n);setLock(i);
     say(`<b>Not quite.</b> The answer is <b>${correct}</b>. ${fact} This spot is locked until you get 2 more right answers somewhere else.`);
@@ -925,7 +938,7 @@ function checkSecond(){
   const left=[...Array(N).keys()].filter(i=>!G.opened.has(i));
   if(left.length&&left.every(i=>G.locked.has(i))){
     G.second=true;
-    setTimeout(()=>say(`<b>Second chance!</b> Every spot left is locked, so I've opened them up for one more try. Answer right or wrong, you'll get to peek.<span class="ps">P.S. ${G.items[G.paul].h[G.hint++%2]}</span>`),1600);
+    setTimeout(()=>say(`<b>Second chance!</b> Every spot left is locked, so I've opened them up for one more try. Answer right or wrong, you'll get to peek.`),1600);
   }
 }
 
